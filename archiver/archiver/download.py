@@ -59,6 +59,19 @@ def make_thumbnail(video: Path, duration: float, workdir: Path) -> Path:
     return thumb
 
 
+def downscale_video(source: Path, dest: Path, height: int) -> None:
+    """Re-encode to `height` while keeping the frame rate. Audio is copied unchanged."""
+    run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(source),
+        "-vf", f"scale=-2:{height}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-c:a", "copy",
+        "-movflags", "+faststart",
+        str(dest),
+    ])
+
+
 def download_chat(vod_id: str, workdir: Path) -> Path:
     out = workdir / "chat-raw.json"
     run([

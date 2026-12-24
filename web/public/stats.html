@@ -3,19 +3,27 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>sennyk4 Stats</title>
+    <title>Stats · sk4.lol</title>
     <meta name="description" content="Public chat and stream statistics for sennyk4." />
+    <script>
+      document.documentElement.dataset.theme = localStorage.getItem("sk4-theme") === "dark" ? "dark" : "light";
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Text&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <header class="site-header">
-      <a class="brand" href="/">sennyk4<span>.vods</span></a>
       <nav>
         <a href="/">VODs</a>
         <a href="/stats" class="active">Stats</a>
       </nav>
-      <div class="header-spacer"></div>
-      <a class="live-pill" target="_blank" rel="noopener">LIVE</a>
+      <a class="brand" href="/">sk4.lol</a>
+      <div class="header-actions">
+        <a class="live-pill" target="_blank" rel="noopener">LIVE</a>
+        <button class="theme-toggle" type="button">Dark</button>
+      </div>
     </header>
     <main>
       <h1>Stream &amp; Chat Stats</h1>
@@ -38,7 +46,7 @@
         </section>
         <section class="panel">
           <h2>When sennyk4 streams</h2>
-          <p class="muted" style="margin-top: -8px; font-size: 13px">Hours live by weekday and hour, in your local time zone.</p>
+          <p class="muted" style="margin-top: -8px; font-size: 14px">Hours live by weekday and hour, in your local time zone.</p>
           <div class="heatmap" id="heatmap"></div>
         </section>
         <section class="panel">

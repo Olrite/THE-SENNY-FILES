@@ -21,6 +21,7 @@ function vodCard(vod) {
       { class: "thumb" },
       thumb ? el("img", { src: thumb, alt: "", loading: "lazy", onerror: (e) => e.target.remove() }) : null,
       !vod.archived && el("span", { class: "badge twitch", title: "Not archived yet; plays from Twitch" }, "On Twitch"),
+      vod.downscale_notice && el("span", { class: "badge downscale" }, "Downgrading resolution soon"),
       el("span", { class: "badge duration" }, formatDuration(vod.duration_seconds)),
       el("span", { class: "badge date" }, formatDate(vod.created_at)),
     ),
@@ -47,7 +48,7 @@ async function load() {
     document.getElementById("vod-count").textContent = `${formatNumber(data.total)} ${data.total === 1 ? "broadcast" : "broadcasts"}`;
     grid.replaceChildren(...data.vods.map(vodCard));
     if (!data.vods.length) {
-      grid.replaceChildren(el("div", { class: "empty", style: "grid-column: 1 / -1" }, query ? "No VODs match that search." : "No VODs archived yet."));
+      grid.replaceChildren(el("div", { class: "empty" }, query ? "No VODs match that search." : "No VODs archived yet."));
     }
     pagination.hidden = pages <= 1;
     prev.disabled = page <= 1;
@@ -55,7 +56,7 @@ async function load() {
     document.getElementById("page-label").textContent = `Page ${page} of ${pages}`;
   } catch (err) {
     console.error(err);
-    grid.replaceChildren(el("div", { class: "empty", style: "grid-column: 1 / -1" }, "Couldn't load VODs. Try again in a moment."));
+    grid.replaceChildren(el("div", { class: "empty" }, "Couldn't load VODs. Try again in a moment."));
   }
 }
 

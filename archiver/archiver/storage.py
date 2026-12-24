@@ -29,3 +29,7 @@ class B2Storage:
         size_mb = path.stat().st_size / 1024**2
         log.info("Uploading %s (%.1f MB) to b2://%s/%s", path.name, size_mb, self.bucket, key)
         self.s3.upload_file(str(path), self.bucket, key, ExtraArgs=extra, Config=TRANSFER)
+
+    def download(self, key: str, path: Path) -> None:
+        log.info("Downloading b2://%s/%s", self.bucket, key)
+        self.s3.download_file(self.bucket, key, str(path), Config=TRANSFER)

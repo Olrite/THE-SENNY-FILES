@@ -1,6 +1,6 @@
-# sennyk4 VODs
+# sk4.lol
 
-Full-length archive of sennyk4's Twitch broadcasts, with chat replay and public chat/stream stats.
+Archive of sennyk4's Twitch broadcasts, with chat replay and public chat/stream stats. The site is served at [sk4.lol](https://sk4.lol).
 
 ```
  VPS (Docker)                         Backblaze B2 (private bucket)
@@ -22,7 +22,7 @@ Full-length archive of sennyk4's Twitch broadcasts, with chat replay and public 
 ```
 
 - `web/` – Cloudflare Worker serving the static site, the JSON API, and a signed proxy to the private B2 bucket.
-- `archiver/` – Docker service modeled on [Ganymede](https://github.com/zibbp/ganymede)'s watched-channel mode: it polls Twitch, downloads each finished broadcast plus its chat, uploads to B2, and reports metadata/stats to the Worker. It also samples live viewer counts every couple of minutes.
+- `archiver/` – Docker service that polls Twitch, downloads each finished broadcast plus its chat, uploads to B2, and reports metadata/stats to the Worker. It also samples live viewer counts every couple of minutes.
 
 ## Costs
 
@@ -35,7 +35,7 @@ Measured on sennyk4's VODs, 1080p60 is about **3.4 GB per hour** (≈14 GB for a
 | B2 → Cloudflare bandwidth | Free |
 | VPS | ~$4–6/mo |
 
-Storage grows every month you archive. Switching `MAX_HEIGHT` to `720` cuts it by ~58%.
+New archives are kept at 1080p for 90 days, then re-encoded to 720p, which cuts each VOD's storage by roughly half from that point on.
 
 ## Setup
 
@@ -64,16 +64,16 @@ npx wrangler secret put INGEST_TOKEN          # long random string, also used by
 npm run deploy
 ```
 
-Set `B2_ENDPOINT` and `B2_BUCKET` in `wrangler.jsonc` to match your bucket. To use a custom domain, add it under the Worker's **Settings → Domains & Routes** in the Cloudflare dashboard.
+Set `B2_ENDPOINT` and `B2_BUCKET` in `wrangler.jsonc` to match your bucket. The Worker is attached to `sk4.lol`.
 
-Local development: `npm run db:migrate:local`, put the same secrets in `web/.dev.vars`, then `npm run dev`.
+Local development: `npm run db:migrate:local`, put the same secrets in `web/.dev.vars`, then `npm run dev`. Open `http://localhost:8787`.
 
 ### 4. Archiver (VPS)
 
 Use any Linux VPS with Docker (x86-64 or ARM64). The disk needs roughly **2.2× the largest VOD** free, because the download is remuxed before upload. That's about 40 GB for normal streams; Twitch splits marathons into 48-hour VODs, which need ~360 GB, so attach a block volume if sennyk4 does those.
 
 ```bash
-git clone <this repo> && cd sennyk4-vods/archiver
+git clone <this repo> && cd sk4-lol/archiver
 cp .env.example .env    # fill in Twitch, B2 read/write key, SITE_URL and INGEST_TOKEN
 docker compose up -d --build
 docker compose logs -f
@@ -83,8 +83,9 @@ On first start (`BACKFILL=true`) it archives every past broadcast still on Twitc
 
 ## How it works
 
-- **Video**: `yt-dlp` picks the best rendition at or below `MAX_HEIGHT` (1080p60 for sennyk4), then `ffmpeg` remuxes it with `+faststart` so browsers can seek immediately. Nothing is re-encoded.
-- **Chat**: `TwitchDownloaderCLI chatdownload` (the same tool Ganymede uses) fetches the full chat. The raw JSON is kept gzipped in B2, and a compact replay file (~10× smaller) is generated for the player. Twitch, 7TV and BTTV emotes are recognized.
+- **Video**: `yt-dlp` picks the best rendition at or below `MAX_HEIGHT` (1080p60 for sennyk4), then `ffmpeg` remuxes it with `+faststart` so browsers can seek immediately. Nothing is re-encoded at archive time.
+- **Long-term resolution**: 90 days after a VOD is archived (`archived_at`), the archiver downloads it from B2, re-encodes it to 720p (keeping the frame rate), uploads the smaller file over the original, and records the new size. Starting 7 days before that date, the grid and the VOD page show a notice. `DOWNSCALE_AFTER_DAYS`, `DOWNSCALE_NOTICE_DAYS`, and `DOWNSCALE_HEIGHT` in `wrangler.jsonc` control the notice; the archiver's `DOWNSCALE_AFTER_DAYS` and `DOWNSCALE_HEIGHT` must match. The VPS disk needs room for the original plus the 720p copy while this runs.
+- **Chat**: `TwitchDownloaderCLI chatdownload` fetches the full chat. The raw JSON is kept gzipped in B2, and a compact replay file is generated for the player. Twitch, 7TV and BTTV emotes are recognized.
 - **Stats**: per-VOD chatter and emote counts plus a per-minute message timeline are stored in D1. Live viewer counts are sampled while sennyk4 is live. The stats page aggregates these into leaderboards, viewer and message charts, category totals and a weekday/hour schedule heatmap.
 - **Not-yet-archived VODs**: on every check the archiver sends the site the full list of VODs on Twitch, so new broadcasts appear in the grid immediately with an "On Twitch" badge and play in Twitch's embedded player. Once archived, they switch to the archived copy with chat replay. If an archived file ever fails to load, the page falls back to Twitch's player. Unarchived entries are removed once Twitch deletes the VOD; archived VODs are kept permanently. Twitch's embed only works on the domain the page is served from (and `localhost`, not `127.0.0.1`, during development).
 - **Retries**: failures are retried on later passes, up to `MAX_ATTEMPTS` times per VOD, tracked in `data/state.db`.

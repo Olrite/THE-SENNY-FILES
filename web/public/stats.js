@@ -1,10 +1,11 @@
-import { api, el, formatDate, formatHours, formatNumber, initLivePill, emoteUrl } from "./common.js";
+import { api, el, formatDate, formatHours, formatNumber, initLivePill, emoteUrl, themeColors } from "./common.js";
 
-const COLORS = ["#a970ff", "#00c8af", "#ff6905", "#eb0400", "#1f69ff", "#fac800", "#57bee6", "#ff75e6", "#7ce300", "#adadb8"];
-const axis = { ticks: { color: "#adadb8" }, grid: { color: "#2f2f35" } };
+const theme = themeColors();
+const COLORS = [theme.accent, theme.muted, theme.text, "#6b6b6b", "#9a9a9a", "#3d3d3d"];
+const axis = { ticks: { color: theme.muted }, grid: { color: theme.line } };
 
 if (window.Chart) {
-  Chart.defaults.color = "#adadb8";
+  Chart.defaults.color = theme.muted;
   Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
 }
 
@@ -45,8 +46,8 @@ function renderCharts(stats) {
     data: {
       labels: streams.map((s) => formatDate(s.started_at, { month: "short", day: "numeric" })),
       datasets: [
-        { label: "Peak", data: streams.map((s) => s.peak_viewers), borderColor: "#a970ff", backgroundColor: "#a970ff", tension: 0.3 },
-        { label: "Average", data: streams.map((s) => s.avg_viewers), borderColor: "#00c8af", backgroundColor: "#00c8af", tension: 0.3 },
+        { label: "Peak", data: streams.map((s) => s.peak_viewers), borderColor: theme.accent, backgroundColor: theme.accent, tension: 0.3 },
+        { label: "Average", data: streams.map((s) => s.avg_viewers), borderColor: theme.muted, backgroundColor: theme.muted, tension: 0.3 },
       ],
     },
     options: { maintainAspectRatio: false, scales: { x: axis, y: { ...axis, beginAtZero: true } } },
@@ -57,7 +58,7 @@ function renderCharts(stats) {
     type: "bar",
     data: {
       labels: vods.map((v) => formatDate(v.created_at, { month: "short", day: "numeric" })),
-      datasets: [{ label: "Messages", data: vods.map((v) => v.message_count), backgroundColor: "#a970ff" }],
+      datasets: [{ label: "Messages", data: vods.map((v) => v.message_count), backgroundColor: theme.accent }],
     },
     options: {
       maintainAspectRatio: false,
@@ -98,7 +99,7 @@ function renderHeatmap(stats) {
       cells.push(el("div", {
         class: "cell",
         title: `${day} ${h}:00 · ${v.toFixed(1)}h live`,
-        style: v ? `background: rgba(169, 112, 255, ${0.15 + 0.85 * (v / max)})` : null,
+        style: v ? `background: color-mix(in srgb, var(--accent) ${Math.round(18 + 82 * (v / max))}%, transparent)` : null,
       }));
     }
   });

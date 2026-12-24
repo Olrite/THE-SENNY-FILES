@@ -32,6 +32,8 @@ class Config:
     backfill: bool
     max_attempts: int
     delete_local_after_upload: bool
+    downscale_after_days: int
+    downscale_height: int
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -52,4 +54,6 @@ class Config:
             backfill=_bool("BACKFILL", True),
             max_attempts=int(os.environ.get("MAX_ATTEMPTS", "5")),
             delete_local_after_upload=_bool("DELETE_LOCAL_AFTER_UPLOAD", True),
+            downscale_after_days=int(os.environ.get("DOWNSCALE_AFTER_DAYS", "90")),
+            downscale_height=int(os.environ.get("DOWNSCALE_HEIGHT", "720")),
         )

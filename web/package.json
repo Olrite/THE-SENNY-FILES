@@ -1,5 +1,5 @@
 {
-  "name": "sennyk4-vods-web",
+  "name": "sk4-lol-web",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,5 +10,9 @@
   },
   "devDependencies": {
     "wrangler": "^4.177.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261217.1": true
   }
 }

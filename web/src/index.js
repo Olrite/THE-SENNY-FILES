@@ -4,6 +4,28 @@ const PAGE_SIZE = 24;
 const LIVE_WINDOW_MS = 10 * 60 * 1000;
 const D1_BATCH_SIZE = 200;
 
+function downscalePolicy(env) {
+  return {
+    afterDays: Number(env.DOWNSCALE_AFTER_DAYS || 90),
+    noticeDays: Number(env.DOWNSCALE_NOTICE_DAYS || 7),
+    height: Number(env.DOWNSCALE_HEIGHT || 720),
+  };
+}
+
+/** Due date for a stored VOD that is still above the long-term resolution, or null if it won't be downscaled. */
+function downscaleDueAt(vod, policy) {
+  if (!vod.video_key || !vod.archived_at || vod.downscaled_at || !(vod.height > policy.height)) return null;
+  return new Date(Date.parse(vod.archived_at) + policy.afterDays * 86400000).toISOString();
+}
+
+function withDownscale(vod, policy, now = Date.now()) {
+  const due = downscaleDueAt(vod, policy);
+  vod.downscale_due_at = due;
+  vod.downscale_notice = !!due && now >= Date.parse(due) - policy.noticeDays * 86400000;
+  vod.downscale_height = policy.height;
+  return vod;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -51,6 +73,7 @@ async function handleApi(request, env, url) {
     const total = await env.DB.prepare(`SELECT COUNT(*) AS n FROM vods v ${where}`).bind(...binds).first("n");
     const { results } = await env.DB.prepare(
       `SELECT v.id, v.title, v.game, v.created_at, v.duration_seconds, v.thumbnail_key, v.thumbnail_url, v.height,
+              v.video_key, v.archived_at, v.downscaled_at,
               v.video_key IS NOT NULL AS archived, s.message_count
        FROM vods v LEFT JOIN vod_chat_stats s ON s.vod_id = v.id
        ${where}
@@ -59,8 +82,12 @@ async function handleApi(request, env, url) {
     )
       .bind(...binds)
       .all();
-    return json({ page, page_size: PAGE_SIZE, total, vods: results }, 200, cache);
+    const policy = downscalePolicy(env);
+    return json({ page, page_size: PAGE_SIZE, total, vods: results.map((v) => withDownscale(v, policy)) }, 200, cache);
   }
+
+  const chatMatch = /^\/api\/vods\/(\d+)\/chat$/.exec(url.pathname);
+  if (chatMatch) return await twitchVodChat(chatMatch[1], url);
 
   const vodMatch = /^\/api\/vods\/(\d+)$/.exec(url.pathname);
   if (vodMatch) {
@@ -85,7 +112,7 @@ async function handleApi(request, env, url) {
       .all();
     vod.chapters = JSON.parse(vod.chapters || "[]");
     vod.timeline = JSON.parse(vod.timeline || "[]");
-    return json({ ...vod, top_chatters: topChatters, top_emotes: topEmotes }, 200, cache);
+    return json({ ...withDownscale(vod, downscalePolicy(env)), top_chatters: topChatters, top_emotes: topEmotes }, 200, cache);
   }
 
   if (url.pathname === "/api/live") {
@@ -165,6 +192,48 @@ async function buildStats(env) {
   };
 }
 
+// Twitch does not allow embedding chat replay. This public persisted query is what Twitch's own
+// VOD page uses, so an unarchived broadcast can still show that stream's chat.
+const TWITCH_WEB_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+const VOD_COMMENTS_HASH = "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a";
+
+async function twitchVodChat(videoId, url) {
+  const cursor = url.searchParams.get("cursor");
+  const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset") || "0", 10) || 0);
+  const variables = cursor ? { videoID: videoId, cursor } : { videoID: videoId, contentOffsetSeconds: offset };
+  const upstream = await fetch("https://gql.twitch.tv/gql", {
+    method: "POST",
+    headers: { "Client-ID": TWITCH_WEB_CLIENT_ID, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      operationName: "VideoCommentsByOffsetOrCursor",
+      variables,
+      extensions: { persistedQuery: { version: 1, sha256Hash: VOD_COMMENTS_HASH } },
+    }),
+  });
+  if (!upstream.ok) return json({ error: "Twitch chat unavailable" }, 502);
+  const payload = await upstream.json();
+  const comments = payload?.data?.video?.comments;
+  if (!comments) return json({ error: "Twitch chat unavailable" }, 502);
+
+  const normalized = [];
+  for (const edge of comments.edges || []) {
+    const node = edge?.node;
+    const name = node?.commenter?.displayName;
+    if (!name) continue;
+    const fragments = (node.message?.fragments || []).map((frag) => {
+      const emoteId = frag.emote?.emoteID || frag.emoticon?.emoticonID;
+      return emoteId ? [emoteId, frag.text || ""] : frag.text || "";
+    });
+    normalized.push([node.contentOffsetSeconds || 0, name, node.message?.userColor || null, fragments]);
+  }
+  const last = comments.edges?.[comments.edges.length - 1];
+  return json(
+    { comments: normalized, cursor: last?.cursor || null, has_next: !!comments.pageInfo?.hasNextPage },
+    200,
+    { "cache-control": "public, max-age=60" },
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Ingest API (called by the archiver, bearer-token protected)
 // ---------------------------------------------------------------------------
@@ -207,6 +276,32 @@ async function handleIngest(request, env, url) {
 
   if (url.pathname === "/api/ingest/vod" && request.method === "POST") {
     await ingestVod(env, await request.json());
+    return json({ ok: true });
+  }
+
+  if (url.pathname === "/api/ingest/downscale-candidates" && request.method === "GET") {
+    const policy = downscalePolicy(env);
+    const cutoff = new Date(Date.now() - policy.afterDays * 86400000).toISOString();
+    const { results } = await env.DB.prepare(
+      `SELECT id, video_key, height, width, size_bytes, archived_at
+       FROM vods
+       WHERE video_key IS NOT NULL AND downscaled_at IS NULL AND height > ?1 AND archived_at <= ?2
+       ORDER BY archived_at ASC`,
+    )
+      .bind(policy.height, cutoff)
+      .all();
+    return json({ height: policy.height, vods: results });
+  }
+
+  const downscaleMatch = /^\/api\/ingest\/vod\/(\d+)\/downscaled$/.exec(url.pathname);
+  if (downscaleMatch && request.method === "POST") {
+    const body = await request.json();
+    await env.DB.prepare(
+      `UPDATE vods SET width = ?, height = ?, size_bytes = ?, downscaled_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+       WHERE id = ? AND video_key IS NOT NULL`,
+    )
+      .bind(body.width ?? null, body.height ?? null, body.size_bytes ?? null, downscaleMatch[1])
+      .run();
     return json({ ok: true });
   }
 

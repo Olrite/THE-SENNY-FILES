@@ -1,4 +1,4 @@
-import { api, el, formatDate, formatDuration, formatNumber, initLivePill, mediaUrl, emoteUrl } from "./common.js";
+import { api, el, formatDate, formatDuration, formatNumber, initLivePill, mediaUrl, emoteUrl, themeColors } from "./common.js";
 
 const MAX_CHAT_LINES = 150;
 
@@ -57,16 +57,49 @@ async function useTwitchPlayer(vod, startAt) {
     autoplay: false,
     time: `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m${s % 60}s`,
   });
-  player.addEventListener(Twitch.Player.SEEK, () => emit("seek"));
-  setInterval(() => emit("tick"), 500);
+  // getCurrentTime() stays 0 until playback starts, even after the player seeks to ?t=.
+  let current = s;
+  const readTime = () => {
+    const t = player.getCurrentTime();
+    if (typeof t === "number" && t > 0) current = t;
+    return current;
+  };
+  player.addEventListener(Twitch.Player.READY, () => { readTime(); emit("seek"); });
+  player.addEventListener(Twitch.Player.SEEK, () => {
+    const t = player.getCurrentTime();
+    if (typeof t === "number") current = t;
+    emit("seek");
+  });
+  setInterval(() => { readTime(); emit("tick"); }, 500);
   playback = {
-    time: () => player.getCurrentTime() || 0,
-    seek: (sec) => { player.seek(sec); player.play(); },
+    time: () => readTime(),
+    seek: (sec) => { current = sec; player.seek(sec); player.play(); },
   };
 }
 
 function setSourceNote(text) {
   document.getElementById("source-note").textContent = text;
+}
+
+function showUnavailableStats() {
+  const message = "This data isn't available because this broadcast hasn't been archived yet.";
+  for (const panel of document.querySelectorAll(".grid-2 .panel")) {
+    panel.querySelector(".muted")?.remove();
+    panel.querySelector(".chart-box")?.remove();
+    panel.querySelector("table")?.remove();
+    panel.append(el("div", { class: "notice" }, message));
+  }
+}
+
+function showDownscaleNotice(vod) {
+  const box = document.getElementById("downscale-notice");
+  if (!vod.downscale_notice || !vod.downscale_due_at) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  box.hidden = false;
+  box.textContent = "Downgrading resolution soon";
 }
 
 function rankTable(table, headers, rows) {
@@ -91,8 +124,9 @@ async function loadVod() {
     return;
   }
 
-  document.title = `${vod.title} · sennyk4 VODs`;
+  document.title = `${vod.title} · sk4.lol`;
   document.getElementById("title").textContent = vod.title;
+  showDownscaleNotice(vod);
 
   const startAt = Number.parseFloat(params.get("t")) || 0;
   if (vod.video_key) {
@@ -103,7 +137,7 @@ async function loadVod() {
   } else {
     setSourceNote("This broadcast hasn't been archived yet, so it's playing from Twitch.");
     useTwitchPlayer(vod, startAt);
-    document.querySelector(".grid-2").hidden = true;
+    showUnavailableStats();
   }
 
   const meta = [
@@ -120,6 +154,11 @@ async function loadVod() {
       el("button", { class: "chapter", onclick: () => seek(ch.start_seconds) }, `${formatDuration(ch.start_seconds)} · ${ch.game}`),
     ),
   );
+
+  if (!vod.video_key) {
+    loadTwitchChat(vod.id, startAt);
+    return;
+  }
 
   rankTable(
     document.getElementById("chatters"),
@@ -144,22 +183,22 @@ async function loadVod() {
 
   drawActivity(vod.timeline);
   if (vod.chat_key) loadChat(mediaUrl(vod.chat_key));
-  else if (!vod.video_key) chatLog.replaceChildren(el("div", { class: "chat-empty" }, "Chat replay will appear here once this broadcast is archived."));
   else chatLog.replaceChildren(el("div", { class: "chat-empty" }, "No chat replay for this VOD."));
 }
 
 function drawActivity(timeline) {
   if (!window.Chart || !timeline.length) return;
+  const theme = themeColors();
   new Chart(document.getElementById("activity"), {
     type: "bar",
     data: {
       labels: timeline.map((_, i) => formatDuration(i * 60)),
-      datasets: [{ data: timeline, backgroundColor: "#a970ff", borderWidth: 0, barPercentage: 1, categoryPercentage: 1 }],
+      datasets: [{ data: timeline, backgroundColor: theme.accent, borderWidth: 0, barPercentage: 1, categoryPercentage: 1 }],
     },
     options: {
       maintainAspectRatio: false,
       plugins: { legend: { display: false } },
-      scales: { x: { ticks: { color: "#adadb8", maxTicksLimit: 12 }, grid: { display: false } }, y: { ticks: { color: "#adadb8" }, grid: { color: "#2f2f35" } } },
+      scales: { x: { ticks: { color: theme.muted, maxTicksLimit: 12 }, grid: { display: false } }, y: { ticks: { color: theme.muted }, grid: { color: theme.line } } },
       onClick: (_evt, elements) => { if (elements.length) seek(elements[0].index * 60); },
     },
   });
@@ -220,6 +259,125 @@ async function loadChat(url) {
 
   listeners.tick.add(() => sync());
   listeners.seek.add(() => sync(true));
+  sync(true);
+}
+
+// Loads that broadcast's chat from Twitch and keeps it in sync with the embedded player.
+async function loadTwitchChat(vodId, startAt) {
+  const panel = document.querySelector(".chat-panel");
+  panel.classList.remove("twitch-chat");
+  panel.querySelector("header").textContent = "Chat replay";
+  if (!document.getElementById("chat")) {
+    panel.append(el("div", { class: "chat-log", id: "chat" }));
+  }
+  const log = document.getElementById("chat");
+  log.replaceChildren(el("div", { class: "chat-empty" }, "Loading chat from this broadcast…"));
+
+  let comments = [];
+  let cursor = null;
+  let hasNext = true;
+  let loading = false;
+  let loadedFrom = 0;
+  let loadedUntil = 0;
+
+  const fetchPage = async (offset) => {
+    if (loading) return false;
+    loading = true;
+    const reset = offset != null;
+    const qs = new URLSearchParams();
+    if (reset) qs.set("offset", String(Math.max(0, Math.floor(offset))));
+    else if (cursor) qs.set("cursor", cursor);
+    else {
+      loading = false;
+      return false;
+    }
+    try {
+      const page = await api(`/api/vods/${encodeURIComponent(vodId)}/chat?${qs}`);
+      comments = reset ? page.comments : comments.concat(page.comments);
+      cursor = page.cursor;
+      hasNext = page.has_next;
+      if (reset) loadedFrom = Math.max(0, Math.floor(offset));
+      loadedUntil = comments.length ? comments[comments.length - 1][0] : loadedFrom;
+      return true;
+    } catch {
+      if (!comments.length) log.replaceChildren(el("div", { class: "chat-empty" }, "Chat for this broadcast isn't available from Twitch."));
+      hasNext = false;
+      return false;
+    } finally {
+      loading = false;
+    }
+  };
+
+  await fetchPage(startAt);
+  if (!comments.length && !hasNext) {
+    if (!log.querySelector(".chat-empty")) log.replaceChildren(el("div", { class: "chat-empty" }, "Nobody chatted during this part of the stream."));
+    return;
+  }
+  bindChat(() => comments, async () => {
+    const time = playback.time();
+    // A seek outside the loaded window has to start a new download at that timestamp.
+    // Ignore the player's initial 0 before it has applied the start time.
+    if (time === 0 && loadedFrom > 2) return false;
+    if (time < loadedFrom - 2 || time > loadedUntil + 45) {
+      log.replaceChildren(el("div", { class: "chat-empty" }, "Loading chat from this broadcast…"));
+      await fetchPage(time);
+      return true;
+    }
+    if (hasNext && time > loadedUntil - 20) await fetchPage(null);
+    return false;
+  });
+}
+
+function bindChat(getComments, beforeSync) {
+  const commentsOf = () => getComments();
+  let rendered = 0;
+  let syncing = false;
+  const line = ([offset, name, color, fragments]) =>
+    el(
+      "div",
+      { class: "chat-line" },
+      el("span", { class: "name", style: `color:${color || "#a970ff"}`, title: formatDuration(offset) }, name),
+      ": ",
+      fragments.map((f) =>
+        typeof f === "string" ? f : el("img", { class: "emote", src: emoteUrl(f[0]), alt: f[1], title: f[1] }),
+      ),
+    );
+  const indexAt = (time) => {
+    const comments = commentsOf();
+    let lo = 0;
+    let hi = comments.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (comments[mid][0] <= time) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  const sync = async (reset = false) => {
+    if (syncing) return;
+    syncing = true;
+    try {
+      if (beforeSync && (await beforeSync())) reset = true;
+      const comments = commentsOf();
+      const log = document.getElementById("chat");
+      if (!log) return;
+      const target = indexAt(playback.time());
+      if (!reset && target === rendered) return;
+      const nearBottom = reset || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+      if (reset || target < rendered || target - rendered > MAX_CHAT_LINES) {
+        log.replaceChildren(...comments.slice(Math.max(0, target - MAX_CHAT_LINES), target).map(line));
+      } else {
+        log.append(...comments.slice(rendered, target).map(line));
+        while (log.childElementCount > MAX_CHAT_LINES) log.firstElementChild.remove();
+      }
+      rendered = target;
+      if (nearBottom) log.scrollTop = log.scrollHeight;
+    } finally {
+      syncing = false;
+    }
+  };
+  listeners.tick.add(() => { sync(); });
+  listeners.seek.add(() => { sync(true); });
   sync(true);
 }
 

@@ -1,8 +1,13 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "sennyk4-vods",
+  "name": "sk4-lol",
   "main": "src/index.js",
   "compatibility_date": "2026-12-24",
+  "workers_dev": true,
+  "preview_urls": true,
+  "routes": [
+    { "pattern": "sk4.lol", "custom_domain": true }
+  ],
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
@@ -13,8 +18,7 @@
     {
       "binding": "DB",
       "database_name": "sennyk4-vods",
-      // Replace with the id printed by: npx wrangler d1 create sennyk4-vods
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "database_id": "0a39fb7b-2a7b-479d-909f-7df25cf23a39",
       "migrations_dir": "migrations"
     }
   ],
@@ -23,7 +27,11 @@
     "B2_ENDPOINT": "https://s3.us-west-004.backblazeb2.com",
     "B2_BUCKET": "sennyk4-vods",
     // Bots excluded from chatter leaderboards
-    "IGNORED_CHATTERS": "nightbot,streamelements,streamlabs,moobot,fossabot,sery_bot,wizebot,soundalerts,kofistreambot,pokemoncommunitygame"
+    "IGNORED_CHATTERS": "nightbot,streamelements,streamlabs,moobot,fossabot,sery_bot,wizebot,soundalerts,kofistreambot,pokemoncommunitygame",
+    // Must match the archiver's DOWNSCALE_* settings so the site notice lines up with when files are re-encoded
+    "DOWNSCALE_AFTER_DAYS": "90",
+    "DOWNSCALE_NOTICE_DAYS": "7",
+    "DOWNSCALE_HEIGHT": "720"
   },
   // Secrets (set with `npx wrangler secret put <NAME>`):
   //   B2_ACCESS_KEY_ID, B2_SECRET_ACCESS_KEY  - read-only B2 application key for the bucket

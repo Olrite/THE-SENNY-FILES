@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from .chat import extract_chapters, fetch_third_party_emotes, process_chat
 from .config import Config
-from .download import download_chat, download_video, make_thumbnail, probe
+from .download import download_chat, download_video, downscale_video, make_thumbnail, probe
 from .site import SiteClient
 from .state import State
 from .storage import B2Storage
@@ -166,6 +166,48 @@ class Archiver:
         if self.config.delete_local_after_upload:
             shutil.rmtree(workdir, ignore_errors=True)
 
+    # -- long-term resolution ------------------------------------------------
+
+    def downscale_due(self) -> None:
+        """Re-encode archived VODs older than DOWNSCALE_AFTER_DAYS down to 720p, one at a time."""
+        candidates = self.site.downscale_candidates()
+        target = candidates.get("height") or self.config.downscale_height
+        for vod in candidates.get("vods") or []:
+            vod_id = vod["id"]
+            key = f"downscale:{vod_id}"
+            if self.state.attempts(key) >= self.config.max_attempts:
+                continue
+            try:
+                self.downscale(vod_id, vod["video_key"], target)
+                self.state.clear(key)
+            except Exception as err:
+                log.exception("Failed to downscale VOD %s", vod_id)
+                self.state.record_failure(key, repr(err))
+
+    def downscale(self, vod_id: str, video_key: str, height: int) -> None:
+        workdir = self.config.data_dir / "work" / f"downscale-{vod_id}"
+        if workdir.exists():
+            shutil.rmtree(workdir)
+        workdir.mkdir(parents=True)
+        log.info("Downscaling VOD %s to %sp", vod_id, height)
+        try:
+            source = workdir / "source.mp4"
+            self.storage.download(video_key, source)
+            before = source.stat().st_size
+            dest = workdir / "video.mp4"
+            downscale_video(source, dest, height)
+            info = probe(dest)
+            if not info["height"] or info["height"] > height:
+                raise RuntimeError(f"downscale produced height {info['height']}, expected <= {height}")
+            size = dest.stat().st_size
+            if size >= before:
+                raise RuntimeError(f"downscaled file ({size} bytes) is not smaller than the original ({before} bytes)")
+            self.storage.upload(dest, video_key, "video/mp4")
+            self.site.mark_downscaled(vod_id, {"width": info["width"], "height": info["height"], "size_bytes": size})
+            log.info("Downscaled VOD %s to %sp (%.2f GB -> %.2f GB)", vod_id, info["height"], before / 1024**3, size / 1024**3)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
     def run(self):
         threading.Thread(target=self.sample_forever, name="sampler", daemon=True).start()
         while True:
@@ -181,6 +223,7 @@ class Archiver:
                     except Exception as err:
                         log.exception("Failed to archive VOD %s", video["id"])
                         self.state.record_failure(video["id"], repr(err))
+                self.downscale_due()
             except Exception:
                 log.exception("VOD check failed")
             time.sleep(self.config.vod_check_seconds)

@@ -1,5 +1,36 @@
 export const CHANNEL = "sennyk4";
 
+const THEME_KEY = "sk4-theme";
+
+export function currentTheme() {
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+}
+
+export function themeColors() {
+  const styles = getComputedStyle(document.documentElement);
+  return {
+    text: styles.getPropertyValue("--text").trim(),
+    muted: styles.getPropertyValue("--muted").trim(),
+    line: styles.getPropertyValue("--line").trim(),
+    accent: styles.getPropertyValue("--accent").trim(),
+    bg: styles.getPropertyValue("--bg").trim(),
+  };
+}
+
+export function initTheme() {
+  const button = document.querySelector(".theme-toggle");
+  const apply = (theme) => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem(THEME_KEY, theme);
+    if (button) button.textContent = theme === "dark" ? "Light" : "Dark";
+  };
+  apply(currentTheme());
+  button?.addEventListener("click", () => {
+    apply(currentTheme() === "dark" ? "light" : "dark");
+    location.reload();
+  });
+}
+
 export function formatDuration(totalSeconds) {
   const s = Math.max(0, Math.floor(totalSeconds));
   const h = Math.floor(s / 3600);
@@ -44,7 +75,8 @@ export function emoteUrl(ref) {
   const [provider, id] = ref.includes(":") ? ref.split(":", 2) : ["twitch", ref];
   if (provider === "7tv") return `https://cdn.7tv.app/emote/${encodeURIComponent(id)}/2x.webp`;
   if (provider === "bttv") return `https://cdn.betterttv.net/emote/${encodeURIComponent(id)}/2x`;
-  return `https://static-cdn.jtvnw.net/emoticons/v2/${encodeURIComponent(id)}/default/dark/2.0`;
+  const tone = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  return `https://static-cdn.jtvnw.net/emoticons/v2/${encodeURIComponent(id)}/default/${tone}/2.0`;
 }
 
 export async function api(path) {
@@ -54,6 +86,7 @@ export async function api(path) {
 }
 
 export async function initLivePill() {
+  initTheme();
   const pill = document.querySelector(".live-pill");
   if (!pill) return;
   pill.href = `https://twitch.tv/${CHANNEL}`;
