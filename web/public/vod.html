@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>sennyk4 VOD</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="/">sennyk4<span>.vods</span></a>
+      <nav>
+        <a href="/">VODs</a>
+        <a href="/stats">Stats</a>
+      </nav>
+      <div class="header-spacer"></div>
+      <a class="live-pill" target="_blank" rel="noopener">LIVE</a>
+    </header>
+    <main>
+      <div class="watch">
+        <div>
+          <div class="player-wrap"></div>
+          <section class="vod-info">
+            <h1 id="title">Loading…</h1>
+            <div class="muted" id="source-note" style="font-size: 13px"></div>
+            <div class="vod-meta" id="meta"></div>
+            <div class="chapters" id="chapters"></div>
+          </section>
+        </div>
+        <aside class="chat-panel">
+          <header>Chat replay</header>
+          <div class="chat-log" id="chat"><div class="chat-empty">Loading chat…</div></div>
+        </aside>
+      </div>
+
+      <div class="grid-2">
+        <section class="panel">
+          <h2>Chat activity</h2>
+          <p class="muted" style="margin-top: -8px; font-size: 13px">Messages per minute. Click to jump to that moment.</p>
+          <div class="chart-box"><canvas id="activity"></canvas></div>
+        </section>
+        <section class="panel">
+          <h2>Top chatters this stream</h2>
+          <table class="rank" id="chatters"></table>
+        </section>
+        <section class="panel">
+          <h2>Top emotes this stream</h2>
+          <table class="rank" id="emotes"></table>
+        </section>
+      </div>
+    </main>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+    <script type="module" src="/vod.js"></script>
+  </body>
+</html>

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>sennyk4 VODs</title>
+    <meta name="description" content="Full archived broadcasts from sennyk4's Twitch streams." />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="/">sennyk4<span>.vods</span></a>
+      <nav>
+        <a href="/" class="active">VODs</a>
+        <a href="/stats">Stats</a>
+      </nav>
+      <div class="header-spacer"></div>
+      <a class="live-pill" target="_blank" rel="noopener">LIVE</a>
+    </header>
+    <main>
+      <div class="toolbar">
+        <div>
+          <h1>Past Broadcasts</h1>
+          <div class="muted" id="vod-count">&nbsp;</div>
+        </div>
+        <input class="search" id="search" type="search" placeholder="Search titles or games…" autocomplete="off" />
+      </div>
+      <div class="vod-grid" id="grid"></div>
+      <div class="pagination" id="pagination" hidden>
+        <button class="btn" id="prev">Previous</button>
+        <span class="muted" id="page-label"></span>
+        <button class="btn" id="next">Next</button>
+      </div>
+    </main>
+    <script type="module" src="/home.js"></script>
+  </body>
+</html>

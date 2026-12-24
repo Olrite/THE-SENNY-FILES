@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>sennyk4 Stats</title>
+    <meta name="description" content="Public chat and stream statistics for sennyk4." />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="/">sennyk4<span>.vods</span></a>
+      <nav>
+        <a href="/">VODs</a>
+        <a href="/stats" class="active">Stats</a>
+      </nav>
+      <div class="header-spacer"></div>
+      <a class="live-pill" target="_blank" rel="noopener">LIVE</a>
+    </header>
+    <main>
+      <h1>Stream &amp; Chat Stats</h1>
+      <div class="muted">Calculated from archived broadcasts and live viewer counts.</div>
+
+      <div class="stat-cards" id="cards"></div>
+
+      <div class="grid-2">
+        <section class="panel">
+          <h2>Viewers per stream</h2>
+          <div class="chart-box"><canvas id="viewers"></canvas></div>
+        </section>
+        <section class="panel">
+          <h2>Chat messages per stream</h2>
+          <div class="chart-box"><canvas id="messages"></canvas></div>
+        </section>
+        <section class="panel">
+          <h2>Most streamed categories</h2>
+          <div class="chart-box"><canvas id="categories"></canvas></div>
+        </section>
+        <section class="panel">
+          <h2>When sennyk4 streams</h2>
+          <p class="muted" style="margin-top: -8px; font-size: 13px">Hours live by weekday and hour, in your local time zone.</p>
+          <div class="heatmap" id="heatmap"></div>
+        </section>
+        <section class="panel">
+          <h2>Top chatters (all time)</h2>
+          <table class="rank" id="chatters"></table>
+        </section>
+        <section class="panel">
+          <h2>Top emotes (all time)</h2>
+          <table class="rank" id="emotes"></table>
+        </section>
+      </div>
+    </main>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+    <script type="module" src="/stats.js"></script>
+  </body>
+</html>

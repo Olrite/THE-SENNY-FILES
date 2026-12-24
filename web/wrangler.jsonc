@@ -1,0 +1,35 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "sennyk4-vods",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-24",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "html_handling": "drop-trailing-slash",
+    "run_worker_first": ["/api/*", "/media/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "sennyk4-vods",
+      // Replace with the id printed by: npx wrangler d1 create sennyk4-vods
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    // S3 endpoint shown on your B2 bucket page, e.g. https://s3.us-west-004.backblazeb2.com
+    "B2_ENDPOINT": "https://s3.us-west-004.backblazeb2.com",
+    "B2_BUCKET": "sennyk4-vods",
+    // Bots excluded from chatter leaderboards
+    "IGNORED_CHATTERS": "nightbot,streamelements,streamlabs,moobot,fossabot,sery_bot,wizebot,soundalerts,kofistreambot,pokemoncommunitygame"
+  },
+  // Secrets (set with `npx wrangler secret put <NAME>`):
+  //   B2_ACCESS_KEY_ID, B2_SECRET_ACCESS_KEY  - read-only B2 application key for the bucket
+  //   INGEST_TOKEN                            - long random string shared with the archiver
+  "observability": {
+    "enabled": true,
+    "traces": { "enabled": true }
+  }
+}
