@@ -1,5 +1,7 @@
 import { api, el, formatDate, formatHours, formatNumber, initLivePill, emoteUrl, themeColors } from "./common.js";
 
+const allTimeNote = document.getElementById("all-time-note");
+
 const theme = themeColors();
 const COLORS = [theme.accent, theme.muted, theme.text, "#6b6b6b", "#9a9a9a", "#3d3d3d"];
 const axis = { ticks: { color: theme.muted }, grid: { color: theme.line } };
@@ -200,6 +202,11 @@ function highlightRangeButtons() {
   document.getElementById("range-30").classList.toggle("active", isLast30);
   document.getElementById("range-all").setAttribute("aria-pressed", allTime ? "true" : "false");
   document.getElementById("range-30").setAttribute("aria-pressed", isLast30 ? "true" : "false");
+  allTimeNote.hidden = !allTime;
+}
+
+function setAllTimeNote() {
+  allTimeNote.textContent = "All time only includes streams that were still public on Twitch when this archive started on December 24, 2026.";
 }
 
 function renderStats(stats) {
@@ -210,6 +217,7 @@ function renderStats(stats) {
   renderTables(stats);
   if (stats.available?.first) fromInput.min = toInput.min = localDate(stats.available.first);
   if (stats.available?.last) fromInput.max = toInput.max = localDate(stats.available.last);
+  setAllTimeNote();
   highlightRangeButtons();
   const last30 = last30Range();
   const preset = (!stats.range?.from && !stats.range?.to)
@@ -241,6 +249,8 @@ rangeForm.addEventListener("submit", (event) => {
   event.preventDefault();
   loadStats();
 });
+fromInput.addEventListener("change", loadStats);
+toInput.addEventListener("change", loadStats);
 document.getElementById("range-all").addEventListener("click", () => {
   fromInput.value = "";
   toInput.value = "";

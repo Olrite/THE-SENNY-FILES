@@ -55,10 +55,10 @@
       <form class="stats-range" id="range">
         <label>From <input type="date" id="from" name="from" /></label>
         <label>To <input type="date" id="to" name="to" /></label>
-        <button type="submit">Apply</button>
         <button type="button" id="range-30">Last 30 days</button>
         <button type="button" id="range-all">All time</button>
         <span class="muted" id="range-status" hidden></span>
+        <p class="muted" id="all-time-note">All time only includes streams that were still public on Twitch when this archive started on December 24, 2026.</p>
       </form>
 
       <div class="stat-cards" id="cards"></div>
@@ -86,8 +86,8 @@
           <table class="rank" id="chatters"></table>
         </section>
         <section class="panel">
-          <h2 id="emotes-title">Top emotes</h2>
-          <table class="rank" id="emotes"></table>
+          <h2>Top emoters</h2>
+          <table class="rank" id="emote-chatters"></table>
         </section>
         <section class="panel">
           <h2>Top linkers</h2>
@@ -98,8 +98,8 @@
           <table class="rank" id="mention-chatters"></table>
         </section>
         <section class="panel">
-          <h2>Top emoters</h2>
-          <table class="rank" id="emote-chatters"></table>
+          <h2 id="emotes-title">Top emotes</h2>
+          <table class="rank" id="emotes"></table>
         </section>
       </div>
     </main>

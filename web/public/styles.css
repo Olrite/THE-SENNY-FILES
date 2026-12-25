@@ -484,6 +484,7 @@ h2 { font-size: 22px; margin: 0 0 14px; }
 }
 .stats-range label { display: grid; gap: 4px; color: var(--muted); font-size: 14px; }
 .stats-range input[type="date"] {
+  height: 45px;
   padding: 8px 10px;
   border: 1px solid var(--text);
   border-radius: 0;
@@ -492,6 +493,7 @@ h2 { font-size: 22px; margin: 0 0 14px; }
   font: inherit;
 }
 .stats-range button {
+  height: 45px;
   border: 1px solid var(--text);
   background: transparent;
   color: var(--text);
@@ -499,12 +501,16 @@ h2 { font-size: 22px; margin: 0 0 14px; }
   font-size: 13px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  padding: 8px 10px;
+  padding: 0 10px;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
 }
 .stats-range button:hover,
 .stats-range button.active { background: var(--text); color: var(--bg); }
-.stats-range #range-status { flex-basis: 100%; }
+.stats-range #range-status,
+.stats-range #all-time-note { flex-basis: 100%; }
+.stats-range #all-time-note { margin: 0; width: 100%; max-width: none; font-size: 14px; line-height: 1.4; }
 
 .stat-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 28px; margin: 28px 0; }
 .stat-card { border-top: 1px solid var(--line); padding: 14px 0 0; min-width: 0; }
