@@ -1,6 +1,6 @@
 # THE SENNY FILES
 
-![sennyk4](senny.jpg)
+![sennyk4](mugshot.jpg)
 
 Archive of sennyk4's Twitch broadcasts, with chat replay and public chat and stream stats.
 
@@ -14,4 +14,4 @@ The site is available at [sk4.lol](https://sk4.lol) and [senny.olrite.dev](https
 
 ## How archives are kept
 
-New broadcasts are added after the stream ends. The archived video starts at up to 1080p. Ninety days after the stream date, the stored copy is reduced to 720p. Starting seven days before that change, the grid and the watch page show a notice.
+New broadcasts are added after the stream ends. The archived video starts at up to 1080p. Ninety days after the stream date, the stored copy is reduced to 720p. Currently, VODs will not be deleted but this may change due to storage costs.
