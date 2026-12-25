@@ -104,14 +104,24 @@ export async function initLivePill() {
   const pill = document.querySelector(".live-pill");
   if (!pill) return;
   pill.href = `https://twitch.tv/${CHANNEL}`;
-  try {
-    const { live, stream } = await api("/api/live");
-    if (live) {
-      pill.classList.add("show");
-      pill.textContent = `LIVE · ${formatNumber(stream.viewer_count)} viewers`;
-      pill.title = stream.title || "";
+  const refresh = async () => {
+    try {
+      const res = await fetch("/api/live", { cache: "no-store" });
+      if (!res.ok) throw new Error(`/api/live returned ${res.status}`);
+      const { live, stream } = await res.json();
+      pill.classList.toggle("show", !!live);
+      pill.textContent = "LIVE";
+      pill.title = live ? stream?.title || "" : "";
+    } catch {
+      // live status is optional
     }
-  } catch {
-    // live status is optional
-  }
+  };
+  await refresh();
+  // Twitch is only polled every 2 minutes, so a faster recheck cannot learn anything new.
+  setInterval(() => {
+    if (document.visibilityState === "visible") refresh();
+  }, 120000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") refresh();
+  });
 }

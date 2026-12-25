@@ -88,7 +88,7 @@ function useNativePlayer(vod, startAt, onError) {
   for (const quality of qualities) qualitySelect.append(el("option", { value: quality.id }, quality.label));
   const savedQuality = localStorage.getItem("sk4-vod-quality");
   if (qualities.some((quality) => quality.id === savedQuality)) qualitySelect.value = savedQuality;
-  const fullscreenButton = el("button", { type: "button", class: "player-btn", "aria-label": "Fullscreen" }, "Full");
+  const fullscreenButton = el("button", { type: "button", class: "player-btn", "aria-label": "Maximize" }, "Maximize");
   const controls = el("div", { class: "player-controls" }, playButton, timeLabel, volumeButton, volumeSlider, categoryLabel, speedSelect, qualitySelect, fullscreenButton);
 
   const parent = playerWrap.parentElement;
@@ -362,10 +362,16 @@ function useNativePlayer(vod, startAt, onError) {
   qualitySelect.addEventListener("change", () => {
     switchQuality(qualitySelect.value, currentTime(), !video.paused);
   });
+  const syncFullscreenButton = () => {
+    const maximized = document.fullscreenElement === shell;
+    fullscreenButton.textContent = maximized ? "Minimize" : "Maximize";
+    fullscreenButton.setAttribute("aria-label", maximized ? "Minimize" : "Maximize");
+  };
   fullscreenButton.addEventListener("click", () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else shell.requestFullscreen?.();
   });
+  document.addEventListener("fullscreenchange", syncFullscreenButton);
 
   const seekFromPointer = (event) => {
     const rect = timeline.getBoundingClientRect();

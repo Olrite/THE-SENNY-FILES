@@ -3,7 +3,57 @@ const SESSION_MS = 12 * 60 * 60 * 1000;
 const LOGIN_LIMIT = 8;
 const LOGIN_LOCK_MS = 15 * 60 * 1000;
 const HEARTBEAT_STALE_MS = 3 * 60 * 1000;
+const TABLE_COUNT_TTL_MS = 60 * 60 * 1000;
+const DASHBOARD_TTL_MS = 30 * 1000;
 const encoder = new TextEncoder();
+let cachedTableCounts = null;
+let cachedTableCountsAt = 0;
+let cachedDashboard = null;
+let cachedDashboardAt = 0;
+
+async function countTables(env) {
+  return env.DB.prepare(
+    `SELECT
+       (SELECT COUNT(*) FROM vods) AS vods,
+       (SELECT COUNT(*) FROM vod_chat_stats) AS vod_chat_stats,
+       (SELECT COUNT(*) FROM chatter_counts) AS chatter_counts,
+       (SELECT COUNT(*) FROM emote_counts) AS emote_counts,
+       (SELECT COUNT(*) FROM stream_samples) AS stream_samples`,
+  ).first();
+}
+
+async function readTableCounts(env) {
+  if (cachedTableCounts && Date.now() - cachedTableCountsAt < TABLE_COUNT_TTL_MS) return cachedTableCounts;
+  try {
+    const stored = await env.DB.prepare(`SELECT updated_at, payload FROM archive_totals WHERE id = 1`).first();
+    if (stored?.payload && Date.now() - Date.parse(stored.updated_at) < TABLE_COUNT_TTL_MS) {
+      cachedTableCounts = JSON.parse(stored.payload);
+      cachedTableCountsAt = Date.now();
+      return cachedTableCounts;
+    }
+  } catch {
+    // The totals table is created by migration. Until then, count at most once an hour per Worker instance.
+  }
+  // COUNT(*) on chatter_counts and emote_counts scans every row, so refresh these totals at most once an hour.
+  cachedTableCounts = await countTables(env) || {};
+  cachedTableCountsAt = Date.now();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO archive_totals (id, updated_at, payload) VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload`,
+    ).bind(new Date().toISOString(), JSON.stringify(cachedTableCounts)).run();
+  } catch {
+    // Keep serving the dashboard if the totals row cannot be saved yet.
+  }
+  return cachedTableCounts;
+}
+
+async function cachedDashboardResponse(env) {
+  if (cachedDashboard && Date.now() - cachedDashboardAt < DASHBOARD_TTL_MS) return cachedDashboard;
+  cachedDashboard = await dashboard(env);
+  cachedDashboardAt = Date.now();
+  return cachedDashboard;
+}
 
 export function isAdminPath(pathname) {
   return pathname === "/admin" || pathname === "/admin/" || pathname === "/admin.html" || pathname.startsWith("/api/admin/");
@@ -153,6 +203,9 @@ function loginPage() {
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Text:ital@0;1&display=swap" rel="stylesheet" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -289,9 +342,9 @@ async function dashboard(env) {
   const policyDays = Number(env.DOWNSCALE_AFTER_DAYS || 90);
   const policyHeight = Number(env.DOWNSCALE_HEIGHT || 720);
   const cutoff = new Date(Date.now() - policyDays * 86400000).toISOString();
+  const tableCounts = await readTableCounts(env);
   const [
     totals,
-    tables,
     recent,
     pending,
     missingChat,
@@ -312,14 +365,6 @@ async function dashboard(env) {
               MIN(created_at) AS first_created_at,
               MAX(created_at) AS last_created_at
        FROM vods`,
-    ),
-    env.DB.prepare(
-      `SELECT
-         (SELECT COUNT(*) FROM vods) AS vods,
-         (SELECT COUNT(*) FROM vod_chat_stats) AS vod_chat_stats,
-         (SELECT COUNT(*) FROM chatter_counts) AS chatter_counts,
-         (SELECT COUNT(*) FROM emote_counts) AS emote_counts,
-         (SELECT COUNT(*) FROM stream_samples) AS stream_samples`,
     ),
     env.DB.prepare(
       `SELECT id, title, created_at, archived_at, duration_seconds, height, size_bytes, chat_key IS NOT NULL AS has_chat
@@ -388,7 +433,7 @@ async function dashboard(env) {
     d1: {
       name: "sennyk4-vods",
       size_bytes: d1Size,
-      tables: tables.results[0] || {},
+      tables: tableCounts,
     },
     archive: {
       ...archive,
@@ -437,7 +482,7 @@ export async function handleAdmin(request, env, url) {
   if (url.pathname === "/api/admin/dashboard") {
     if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
     if (!authed) return json({ error: "Unauthorized" }, 401);
-    return json(await dashboard(env));
+    return json(await cachedDashboardResponse(env));
   }
 
   if (url.pathname.startsWith("/api/admin/")) return json({ error: "Not found" }, 404);

@@ -34,12 +34,15 @@ export default {
       if (url.pathname.startsWith("/media/")) return await handleMedia(request, env, ctx, url);
       if (url.pathname.startsWith("/api/ingest/")) return await handleIngest(request, env, url);
       if (isAdminPath(url.pathname)) return await handleAdmin(request, env, url);
-      if (url.pathname.startsWith("/api/")) return await handleApi(request, env, url);
+      if (url.pathname.startsWith("/api/")) return await cachedApi(request, env, url);
       if (url.pathname === "/vod" || url.pathname === "/vod.html") return await handleVodPage(request, env, url);
       if (isSharePage(url.pathname)) return await handleSharePage(request, env, url);
       return env.ASSETS.fetch(request);
     } catch (err) {
       console.error(JSON.stringify({ message: "request failed", path: url.pathname, error: String(err?.stack || err) }));
+      if (String(err?.message || err).includes("exceeded D1's free tier daily row read limit")) {
+        return json({ error: "The archive database hit today's free read limit. It resets at midnight UTC." }, 503);
+      }
       return json({ error: "Internal error" }, 500);
     }
   },
@@ -148,6 +151,31 @@ function ignoredChatters(env) {
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+function apiCacheTtl(pathname) {
+  if (pathname === "/api/stats") return 300;
+  if (pathname === "/api/vods" || pathname === "/api/categories" || /^\/api\/vods\/\d+$/.test(pathname)) return 60;
+  return 0;
+}
+
+function apiCacheKey(url) {
+  return new Request(`https://sk4.lol${url.pathname}${url.search}`, { method: "GET" });
+}
+
+async function cachedApi(request, env, url) {
+  const ttl = request.method === "GET" ? apiCacheTtl(url.pathname) : 0;
+  if (ttl) {
+    const hit = await caches.default.match(apiCacheKey(url));
+    if (hit) return hit;
+  }
+  const response = await handleApi(request, env, url);
+  if (!ttl || !response.ok) return response;
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", `public, max-age=${ttl}`);
+  const stored = new Response(response.body, { status: response.status, headers });
+  await caches.default.put(apiCacheKey(url), stored.clone());
+  return stored;
+}
 
 async function handleApi(request, env, url) {
   if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
@@ -276,9 +304,28 @@ async function handleApi(request, env, url) {
   }
 
   if (url.pathname === "/api/live") {
+    const liveHeaders = {
+      "cache-control": "no-store",
+      "cdn-cache-control": "no-store",
+      "cloudflare-cdn-cache-control": "no-store",
+    };
+    const statusRow = await env.DB.prepare(`SELECT updated_at, payload FROM archiver_status WHERE id = 1`).first();
+    const statusAge = statusRow ? Date.now() - Date.parse(statusRow.updated_at) : Infinity;
+    // The archiver reports live/offline about every 15s, so a fresh report beats waiting out the last viewer sample.
+    if (statusRow && Number.isFinite(statusAge) && statusAge < 3 * 60 * 1000) {
+      let live = false;
+      try {
+        live = !!JSON.parse(statusRow.payload || "{}")?.archiver?.live;
+      } catch {
+        live = false;
+      }
+      if (!live) return json({ live: false, stream: null }, 200, liveHeaders);
+      const sample = await env.DB.prepare(`SELECT * FROM stream_samples ORDER BY sampled_at DESC LIMIT 1`).first();
+      return json({ live: true, stream: sample }, 200, liveHeaders);
+    }
     const sample = await env.DB.prepare(`SELECT * FROM stream_samples ORDER BY sampled_at DESC LIMIT 1`).first();
     const live = !!sample && Date.now() - Date.parse(sample.sampled_at) < LIVE_WINDOW_MS;
-    return json({ live, stream: live ? sample : null }, 200, { "cache-control": "public, max-age=30" });
+    return json({ live, stream: live ? sample : null }, 200, liveHeaders);
   }
 
   if (url.pathname === "/api/stats") {
@@ -667,13 +714,18 @@ async function backfillVodCategories(env) {
         const chapters = chaptersFromTwitchVideo(video);
         const game = primaryGame(video, chapters);
         if (!game && !chapters.length) continue;
+        const chaptersJson = JSON.stringify(chapters);
         statements.push(
           env.DB.prepare(
             `UPDATE vods SET
                game = COALESCE(?, game),
                chapters = CASE WHEN chapters IS NULL OR chapters = '[]' THEN ? ELSE chapters END
-             WHERE id = ?`,
-          ).bind(game, JSON.stringify(chapters), slice[n]),
+             WHERE id = ?
+               AND (
+                 (game IS NULL AND ? IS NOT NULL)
+                 OR ((chapters IS NULL OR chapters = '[]') AND ? != '[]')
+               )`,
+          ).bind(game, chaptersJson, slice[n], game, chaptersJson),
         );
       }
       if (statements.length) await env.DB.batch(statements);

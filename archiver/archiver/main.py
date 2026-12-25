@@ -24,6 +24,19 @@ from .twitch import TwitchClient, parse_twitch_duration
 log = logging.getLogger("archiver")
 
 
+def covers_expected_duration(path, expected_seconds: int) -> bool:
+    """A restarted download can leave a playable file that only contains the start of the VOD."""
+    try:
+        actual = probe(path)["duration"]
+    except Exception:
+        return False
+    if actual <= 0:
+        return False
+    if not expected_seconds:
+        return True
+    return actual + 15 >= expected_seconds * 0.98
+
+
 def twitch_thumbnail(video: dict):
     # Twitch serves a 404 placeholder URL (containing "_404") while a VOD is still being processed.
     url = video.get("thumbnail_url") or ""
@@ -153,15 +166,18 @@ class Archiver:
         video_path = workdir / "video.mp4"
         reused = False
         if video_path.exists() and video_path.stat().st_size > 0:
-            try:
-                probe(video_path)
+            if covers_expected_duration(video_path, duration):
                 reused = True
                 log.info("Reusing video already downloaded for %s", vod_id)
-            except Exception:
+            else:
                 log.warning("Discarding incomplete video for %s", vod_id)
                 video_path.unlink(missing_ok=True)
         if not reused:
             raw = next((path for path in workdir.glob("raw.*") if path.is_file() and path.suffix == ".mp4" and path.stat().st_size > 0), None)
+            if raw and not covers_expected_duration(raw, duration):
+                log.warning("Discarding short download for %s", vod_id)
+                raw.unlink(missing_ok=True)
+                raw = None
             if raw:
                 self.status.set_task("remux", "Finishing video remux", vod_id, title, workdir)
                 run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(raw), "-c", "copy", "-movflags", "+faststart", str(video_path)])
@@ -173,6 +189,11 @@ class Archiver:
                 video_path = download_video(vod_id, workdir, self.config.max_height)
                 self.status.add_transfer("download", vod_id, "Video", video_path.stat().st_size)
         info = probe(video_path)
+        if not covers_expected_duration(video_path, duration):
+            video_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Downloaded video for {vod_id} is {info['duration']:.0f}s, but Twitch lists {duration}s"
+            )
         thumb_path = workdir / "thumbnail.jpg"
         if not thumb_path.exists():
             thumb_path = make_thumbnail(video_path, info["duration"], workdir)

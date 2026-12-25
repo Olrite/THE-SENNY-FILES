@@ -59,22 +59,26 @@ function codecDescription(mp4, trackId) {
 
 async function pickEncoderConfig(width, height, bitrate, framerate) {
   const codecs = ["avc1.4d002a", "avc1.4d001f", "avc1.42001f", "avc1.640028"];
-  for (const codec of codecs) {
-    const config = {
-      codec,
-      width,
-      height,
-      bitrate,
-      framerate,
-      hardwareAcceleration: "prefer-hardware",
-      avc: { format: "avc" },
-      latencyMode: "realtime",
-    };
-    try {
-      const support = await VideoEncoder.isConfigSupported(config);
-      if (support.supported) return support.config || config;
-    } catch {
-      // Try the next codec string.
+  // Prefer hardware encoding, then fall back to software when the browser has no hardware encoder.
+  const accelerations = ["prefer-hardware", "prefer-software", "no-preference"];
+  for (const hardwareAcceleration of accelerations) {
+    for (const codec of codecs) {
+      const config = {
+        codec,
+        width,
+        height,
+        bitrate,
+        framerate,
+        hardwareAcceleration,
+        avc: { format: "avc" },
+        latencyMode: "realtime",
+      };
+      try {
+        const support = await VideoEncoder.isConfigSupported(config);
+        if (support.supported) return support.config || config;
+      } catch {
+        // Try the next codec string or acceleration mode.
+      }
     }
   }
   throw new Error("This browser can't encode a lower-quality copy.");
@@ -303,10 +307,30 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
 
   const videoSamples = [];
   const audioSamples = [];
+  const videoPending = new Map();
+  const audioPending = new Map();
+  let nextVideoNumber = null;
+  let nextAudioNumber = null;
   let extractionDone = false;
   // start() emits the opening samples immediately; seek() then restarts extraction.
   // Ignore the pre-seek batch so timestamps stay in order.
   let acceptSamples = false;
+  const sampleTime = (sample) => sample.cts / sample.timescale;
+  const rememberSamples = (pending, nextNumber, samples) => {
+    for (const sample of samples) {
+      if (nextNumber != null && sample.number < nextNumber) continue;
+      if (!pending.has(sample.number)) pending.set(sample.number, sample);
+    }
+  };
+  const releaseContiguous = (pending, queue, nextNumber) => {
+    if (nextNumber == null) return nextNumber;
+    while (pending.has(nextNumber)) {
+      queue.push(pending.get(nextNumber));
+      pending.delete(nextNumber);
+      nextNumber += 1;
+    }
+    return nextNumber;
+  };
   mp4.onSamples = (id, _user, samples) => {
     const last = samples[samples.length - 1];
     if (!acceptSamples) {
@@ -315,14 +339,17 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
     }
     // Copy sample bytes before releaseUsedSamples reclaims the demuxer buffer.
     const copies = samples.map((sample) => ({
+      number: sample.number,
       is_sync: sample.is_sync,
       cts: sample.cts,
       duration: sample.duration,
       timescale: sample.timescale,
       data: sample.data.slice(),
     }));
-    if (id === videoTrack.id) videoSamples.push(...copies);
-    else if (audioTrack && id === audioTrack.id) audioSamples.push(...copies);
+    // seek() can deliver a later fragment before the fragment at the requested time,
+    // and it can repeat samples that arrive again in decode order. Keep them by sample number.
+    if (id === videoTrack.id) rememberSamples(videoPending, nextVideoNumber, copies);
+    else if (audioTrack && id === audioTrack.id) rememberSamples(audioPending, nextAudioNumber, copies);
     if (last) mp4.releaseUsedSamples(id, last.number);
   };
 
@@ -334,10 +361,59 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
   audioSamples.length = 0;
   acceptSamples = true;
   // Seek after start so extraction begins at the keyframe for this timestamp.
-  const seek = mp4.seek(Math.max(0, startAt), true);
+  let seek = mp4.seek(Math.max(0, startAt), true);
   if (typeof seek === "number") fetchOffset = seek;
   else if (seek && typeof seek.offset === "number") fetchOffset = seek.offset;
+  // Video seek lands on the previous keyframe, but audio seek lands on the requested time.
+  // Seek again to the keyframe so the audio track starts with the video.
+  if (typeof seek?.time === "number" && startAt - seek.time > 0.05) {
+    acceptSamples = false;
+    videoPending.clear();
+    audioPending.clear();
+    videoSamples.length = 0;
+    audioSamples.length = 0;
+    nextVideoNumber = null;
+    nextAudioNumber = null;
+    acceptSamples = true;
+    seek = mp4.seek(seek.time, true);
+    if (typeof seek === "number") fetchOffset = seek;
+    else if (seek && typeof seek.offset === "number") fetchOffset = seek.offset;
+  }
+  const seekTime = typeof seek?.time === "number" ? seek.time : Math.max(0, startAt);
   fileEnded = false;
+  let samplesReady = false;
+  let videoStartTime = null;
+  const chooseStarts = () => {
+    if (nextVideoNumber == null) {
+      let chosen = null;
+      for (const sample of videoPending.values()) {
+        if (!sample.is_sync) continue;
+        const time = sampleTime(sample);
+        // A stale fragment from the previous extraction point can arrive with the seek fragment.
+        // Start at the latest keyframe that is still at or before the seek time.
+        if (time <= seekTime + 0.15 && (!chosen || time > sampleTime(chosen))) chosen = sample;
+      }
+      if (chosen) {
+        nextVideoNumber = chosen.number;
+        videoStartTime = sampleTime(chosen);
+      }
+    }
+    if (audioTrack && videoStartTime != null && nextAudioNumber == null) {
+      let chosen = null;
+      let openingAudio = false;
+      for (const sample of audioPending.values()) {
+        const time = sampleTime(sample);
+        if (time + 0.05 < videoStartTime) continue;
+        if (time <= videoStartTime + 0.15) openingAudio = true;
+        if (!chosen || sample.number < chosen.number) chosen = sample;
+      }
+      // Later audio can arrive before the audio that belongs with the seek keyframe.
+      // Do not lock the audio start until that opening sample is present.
+      if (chosen && (openingAudio || fileEnded)) nextAudioNumber = chosen.number;
+    }
+    nextVideoNumber = releaseContiguous(videoPending, videoSamples, nextVideoNumber);
+    nextAudioNumber = releaseContiguous(audioPending, audioSamples, nextAudioNumber);
+  };
 
   const bufferedAhead = () => {
     if (!video.buffered.length) return 0;
@@ -356,28 +432,35 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
         if (encoderError) throw encoderError;
         if (muxerFailed) throw muxerFailed;
 
-        while (videoSamples.length && decoder.decodeQueueSize < 6 && encoder.encodeQueueSize < 6) {
-          const sample = videoSamples.shift();
-          const timestamp = Math.round((sample.cts * 1e6) / sample.timescale);
-          if (timestamp <= lastVideoTimestamp) continue;
-          if (timelineOffset == null && !sample.is_sync) continue;
-          lastVideoTimestamp = timestamp;
-          if (timelineOffset == null) timelineOffset = sample.cts / sample.timescale;
-          decoder.decode(new EncodedVideoChunk({
-            type: sample.is_sync ? "key" : "delta",
-            timestamp,
-            duration: Math.round((sample.duration * 1e6) / sample.timescale),
-            data: sample.data instanceof Uint8Array ? sample.data : new Uint8Array(sample.data),
-          }));
+        // Feed audio before video. The muxer writes the init segment with the first fragment,
+        // and that fragment only includes tracks that already have samples. Chrome rejects the
+        // stream if the quality switch advertised AAC and the init segment has no audio track.
+        // seek() can emit a later fragment before the fragment at the requested time.
+        // Hold samples until the opening decode-order run is contiguous.
+        chooseStarts();
+        if (!samplesReady) {
+          const videoReady = videoSamples.length > 0;
+          const audioReady = !audioTrack || audioSamples.length > 0;
+          if ((!videoReady || !audioReady) && !fileEnded) {
+            await readMore();
+            continue;
+          }
+          samplesReady = true;
         }
-
-        const videoTime = encodedUntil;
+        if (audioTrack && !audioSamples.length && !fileEnded) {
+          await readMore();
+          continue;
+        }
+        const audioLimit = Math.max(encodedUntil, startAt) + 1.2;
         while (audioSamples.length && audioTrack) {
           const sample = audioSamples[0];
           const sampleTime = sample.cts / sample.timescale;
-          if (sampleTime > videoTime + 0.4 && !extractionDone) break;
+          if (sampleTime > audioLimit && !extractionDone) break;
           audioSamples.shift();
+          // Keep audio from the seek keyframe through the requested start time.
+          // Dropping that pre-roll leaves a gap that Chrome cannot play across.
           if (timelineOffset != null && sampleTime + 0.05 < timelineOffset) continue;
+          if (timelineOffset == null && videoStartTime != null && sampleTime + 0.05 < videoStartTime) continue;
           const timestamp = Math.round((sample.cts * 1e6) / sample.timescale);
           if (timestamp <= lastAudioTimestamp) continue;
           lastAudioTimestamp = timestamp;
@@ -387,6 +470,21 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
             timestamp,
             Math.round((sample.duration * 1e6) / sample.timescale),
           );
+        }
+
+        while (videoSamples.length && decoder.decodeQueueSize < 6 && encoder.encodeQueueSize < 6) {
+          const sample = videoSamples.shift();
+          const timestamp = Math.round((sample.cts * 1e6) / sample.timescale);
+          // B-frames are decoded in sample order, and their timestamps can move backward.
+          if (timelineOffset == null && !sample.is_sync) continue;
+          lastVideoTimestamp = timestamp;
+          if (timelineOffset == null) timelineOffset = sample.cts / sample.timescale;
+          decoder.decode(new EncodedVideoChunk({
+            type: sample.is_sync ? "key" : "delta",
+            timestamp,
+            duration: Math.round((sample.duration * 1e6) / sample.timescale),
+            data: sample.data instanceof Uint8Array ? sample.data : new Uint8Array(sample.data),
+          }));
         }
 
         const ahead = (timelineOffset == null ? 0 : encodedUntil - timelineOffset) - (video.currentTime || 0);

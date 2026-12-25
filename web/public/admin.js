@@ -183,4 +183,4 @@ load().catch((err) => {
 });
 setInterval(() => {
   load().catch(() => {});
-}, 10000);
+}, 30000);
