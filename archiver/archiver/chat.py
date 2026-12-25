@@ -10,6 +10,7 @@ import requests
 log = logging.getLogger(__name__)
 
 WORD = re.compile(r"(\s+)")
+LINK = re.compile(r"(?:https?://|www\.)[^\s<>]+", re.I)
 
 
 def fetch_third_party_emotes(twitch_user_id: str) -> dict:
@@ -50,15 +51,29 @@ def extract_chapters(chat_json: dict, duration_seconds: int) -> list:
     return chapters
 
 
-def process_chat(chat_json: dict, duration_seconds: int, third_party: dict) -> tuple:
+def count_links(body: str) -> int:
+    return len(LINK.findall(body or ""))
+
+
+def count_mentions(body: str, channel: str) -> int:
+    """Count @channel mentions. An @ inside a URL, such as tiktok.com/@sennyk4, does not count."""
+    text = LINK.sub(" ", body or "")
+    return len(re.findall(rf"(?<!\w)@{re.escape(channel)}(?!\w)", text, re.I))
+
+
+def process_chat(chat_json: dict, duration_seconds: int, third_party: dict, channel: str = "sennyk4") -> tuple:
     """Returns (compact_replay, stats)."""
     replay = []
     chatters = Counter()
+    links = Counter()
+    mentions = Counter()
+    emote_sends = Counter()
     display_names = {}
     emotes = Counter()
     emote_refs = {}
     bits = 0
     timeline = [0] * max(1, math.ceil(duration_seconds / 60))
+    channel = (channel or "sennyk4").lower()
 
     for comment in chat_json.get("comments") or []:
         commenter = comment.get("commenter") or {}
@@ -70,6 +85,7 @@ def process_chat(chat_json: dict, duration_seconds: int, third_party: dict) -> t
         offset = float(comment.get("content_offset_seconds") or 0)
 
         fragments = []
+        emotes_in_message = 0
         for frag in message.get("fragments") or [{"text": message.get("body", ""), "emoticon": None}]:
             text = frag.get("text") or ""
             emoticon = frag.get("emoticon")
@@ -78,6 +94,7 @@ def process_chat(chat_json: dict, duration_seconds: int, third_party: dict) -> t
                 fragments.append([ref, text])
                 emotes[text] += 1
                 emote_refs[text] = ref
+                emotes_in_message += 1
                 continue
             buffer = ""
             for part in WORD.split(text):
@@ -89,13 +106,20 @@ def process_chat(chat_json: dict, duration_seconds: int, third_party: dict) -> t
                     fragments.append([ref, part])
                     emotes[part] += 1
                     emote_refs[part] = ref
+                    emotes_in_message += 1
                 else:
                     buffer += part
             if buffer:
                 fragments.append(buffer)
 
+        body = message.get("body") or "".join(
+            frag if isinstance(frag, str) else frag[1] for frag in fragments
+        )
         replay.append([round(offset, 2), display, message.get("user_color"), fragments])
         chatters[login] += 1
+        links[login] += count_links(body)
+        mentions[login] += count_mentions(body, channel)
+        emote_sends[login] += emotes_in_message
         display_names[login] = display
         bits += int(message.get("bits_spent") or 0)
         minute = int(offset // 60)
@@ -109,7 +133,17 @@ def process_chat(chat_json: dict, duration_seconds: int, third_party: dict) -> t
         "unique_chatters": len(chatters),
         "bits": bits,
         "timeline": timeline,
-        "chatters": [{"login": login, "display_name": display_names[login], "count": n} for login, n in chatters.items()],
+        "chatters": [
+            {
+                "login": login,
+                "display_name": display_names[login],
+                "count": n,
+                "links": links[login],
+                "mentions": mentions[login],
+                "emotes": emote_sends[login],
+            }
+            for login, n in chatters.items()
+        ],
         "emotes": [{"name": name, "id": emote_refs[name], "count": n} for name, n in emotes.most_common(200)],
     }
     return {"comments": replay}, stats

@@ -19,7 +19,13 @@ class B2Storage:
             endpoint_url=endpoint,
             aws_access_key_id=key_id,
             aws_secret_access_key=application_key,
-            config=BotoConfig(retries={"max_attempts": 10, "mode": "adaptive"}),
+            config=BotoConfig(
+                retries={"max_attempts": 10, "mode": "adaptive"},
+                # B2 closes the connection when boto3 sends the default AWS checksum headers.
+                request_checksum_calculation="when_required",
+                response_checksum_validation="when_required",
+                s3={"addressing_style": "path"},
+            ),
         )
 
     def upload(self, path: Path, key: str, content_type: str, content_encoding: str = None) -> None:

@@ -107,9 +107,7 @@ class Archiver:
     def archive(self, video: dict, third_party: dict) -> None:
         vod_id = video["id"]
         workdir = self.config.data_dir / "work" / vod_id
-        if workdir.exists():
-            shutil.rmtree(workdir)
-        workdir.mkdir(parents=True)
+        workdir.mkdir(parents=True, exist_ok=True)
         prefix = f"vods/{vod_id}"
         log.info("Archiving VOD %s: %s", vod_id, video["title"])
 
@@ -119,14 +117,18 @@ class Archiver:
         chat_key = None
         duration = parse_twitch_duration(video["duration"])
         try:
-            raw_chat_path = download_chat(vod_id, workdir)
+            raw_chat_path = workdir / "chat-raw.json"
+            replay_path = workdir / "chat.json"
+            raw_gz = workdir / "chat-raw.json.gz"
+            if raw_chat_path.exists() and replay_path.exists() and raw_gz.exists():
+                log.info("Reusing chat already downloaded for %s", vod_id)
+            else:
+                raw_chat_path = download_chat(vod_id, workdir)
             raw_chat = json.loads(raw_chat_path.read_text(encoding="utf-8"))
             chapters = extract_chapters(raw_chat, duration)
-            replay, chat_stats = process_chat(raw_chat, duration, third_party)
+            replay, chat_stats = process_chat(raw_chat, duration, third_party, self.config.channel)
 
-            replay_path = workdir / "chat.json"
             replay_path.write_text(json.dumps(replay, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
-            raw_gz = workdir / "chat-raw.json.gz"
             with raw_chat_path.open("rb") as src, gzip.open(raw_gz, "wb") as dst:
                 shutil.copyfileobj(src, dst)
             self.storage.upload(raw_gz, f"{prefix}/chat-raw.json.gz", "application/gzip")
@@ -135,9 +137,17 @@ class Archiver:
         except Exception:
             log.exception("Chat download failed for %s; archiving video without chat", vod_id)
 
-        video_path = download_video(vod_id, workdir, self.config.max_height)
+        video_path = workdir / "video.mp4"
+        if video_path.exists() and video_path.stat().st_size > 0:
+            log.info("Reusing video already downloaded for %s", vod_id)
+        else:
+            for partial in workdir.glob("raw.*"):
+                partial.unlink()
+            video_path = download_video(vod_id, workdir, self.config.max_height)
         info = probe(video_path)
-        thumb_path = make_thumbnail(video_path, info["duration"], workdir)
+        thumb_path = workdir / "thumbnail.jpg"
+        if not thumb_path.exists():
+            thumb_path = make_thumbnail(video_path, info["duration"], workdir)
         size = video_path.stat().st_size
 
         self.storage.upload(thumb_path, f"{prefix}/thumbnail.jpg", "image/jpeg")
@@ -166,10 +176,59 @@ class Archiver:
         if self.config.delete_local_after_upload:
             shutil.rmtree(workdir, ignore_errors=True)
 
+    def backfill_chat_stats(self) -> None:
+        """Recompute link, mention, and emote counts for archives saved before those stats existed."""
+        stale = self.site.chat_backfill()
+        if not stale:
+            return
+        log.info("Refreshing chat stats for %d archived VOD(s)", len(stale))
+        third_party = fetch_third_party_emotes(self.user["id"])
+        for vod in stale:
+            vod_id = str(vod["id"])
+            try:
+                self.refresh_chat_stats(vod, third_party)
+            except Exception:
+                log.exception("Chat stats refresh failed for %s", vod_id)
+
+    def refresh_chat_stats(self, vod: dict, third_party: dict) -> None:
+        vod_id = str(vod["id"])
+        workdir = self.config.data_dir / "work" / f"stats-{vod_id}"
+        if workdir.exists():
+            shutil.rmtree(workdir)
+        workdir.mkdir(parents=True)
+        prefix = f"vods/{vod_id}"
+        raw_gz = workdir / "chat-raw.json.gz"
+        raw_chat_path = workdir / "chat-raw.json"
+        replay_path = workdir / "chat.json"
+        chat_key = vod.get("chat_key")
+        try:
+            try:
+                self.storage.download(f"{prefix}/chat-raw.json.gz", raw_gz)
+                with gzip.open(raw_gz, "rb") as src:
+                    raw_chat_path.write_bytes(src.read())
+            except Exception:
+                log.info("No stored raw chat for %s; downloading it from Twitch", vod_id)
+                raw_chat_path = download_chat(vod_id, workdir)
+                with raw_chat_path.open("rb") as src, gzip.open(raw_gz, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                self.storage.upload(raw_gz, f"{prefix}/chat-raw.json.gz", "application/gzip")
+
+            raw_chat = json.loads(raw_chat_path.read_text(encoding="utf-8"))
+            duration = int(vod.get("duration_seconds") or 0)
+            replay, chat_stats = process_chat(raw_chat, duration, third_party, self.config.channel)
+            replay_path.write_text(json.dumps(replay, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+            if not chat_key:
+                self.storage.upload(replay_path, f"{prefix}/chat.json", "application/json")
+                chat_key = f"{prefix}/chat.json"
+            self.site.post_chat_stats(vod_id, chat_stats, chat_key)
+            log.info("Refreshed chat stats for %s", vod_id)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
     # -- long-term resolution ------------------------------------------------
 
     def downscale_due(self) -> None:
-        """Re-encode archived VODs older than DOWNSCALE_AFTER_DAYS down to 720p, one at a time."""
+        """Re-encode archived VODs whose stream date is older than DOWNSCALE_AFTER_DAYS down to 720p."""
         candidates = self.site.downscale_candidates()
         target = candidates.get("height") or self.config.downscale_height
         for vod in candidates.get("vods") or []:
@@ -223,6 +282,7 @@ class Archiver:
                     except Exception as err:
                         log.exception("Failed to archive VOD %s", video["id"])
                         self.state.record_failure(video["id"], repr(err))
+                self.backfill_chat_stats()
                 self.downscale_due()
             except Exception:
                 log.exception("VOD check failed")

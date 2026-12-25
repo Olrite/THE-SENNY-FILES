@@ -1,20 +1,4 @@
 :root {
-  --bg: #ffffff;
-  --text: #121212;
-  --muted: rgba(18, 18, 18, 0.62);
-  --line: rgba(18, 18, 18, 0.16);
-  --panel: #ffffff;
-  --panel-2: #f4f4f4;
-  --accent: #121212;
-  --accent-text: #ffffff;
-  --live: #121212;
-  --notice-bg: #121212;
-  --notice-text: #ffffff;
-  --shadow: transparent;
-  color-scheme: light;
-}
-
-html[data-theme="dark"] {
   --bg: #121212;
   --text: #f5f5f5;
   --muted: rgba(245, 245, 245, 0.64);
@@ -26,7 +10,23 @@ html[data-theme="dark"] {
   --live: #f5f5f5;
   --notice-bg: #f5f5f5;
   --notice-text: #121212;
+  --shadow: transparent;
   color-scheme: dark;
+}
+
+html[data-theme="light"] {
+  --bg: #ffffff;
+  --text: #121212;
+  --muted: rgba(18, 18, 18, 0.62);
+  --line: rgba(18, 18, 18, 0.16);
+  --panel: #ffffff;
+  --panel-2: #f4f4f4;
+  --accent: #121212;
+  --accent-text: #ffffff;
+  --live: #121212;
+  --notice-bg: #121212;
+  --notice-text: #ffffff;
+  color-scheme: light;
 }
 
 * { box-sizing: border-box; }
@@ -35,8 +35,12 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 15px/1.55 "DM Serif Text", "Times New Roman", serif;
-  letter-spacing: 0.02em;
+  font-family: "DM Serif Text", serif;
+  font-size: 16px;
+  font-weight: 400;
+  font-style: normal;
+  line-height: 1.8;
+  letter-spacing: 0.6px;
 }
 
 a { color: var(--text); text-decoration: none; }
@@ -62,9 +66,10 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .brand {
   justify-self: center;
   color: var(--text);
-  font-size: 34px;
+  font-size: 28px;
   line-height: 1;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
 }
 .brand:hover { text-decoration: none; }
 .header-actions {
@@ -103,7 +108,7 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
 
 main { max-width: 1480px; margin: 0 auto; padding: 36px 40px 64px; }
 
-h1, h2 { font-weight: 400; letter-spacing: 0.03em; }
+h1, h2, h3 { font-family: "DM Serif Text", serif; font-weight: 400; letter-spacing: 0.66px; }
 h1 { font-size: 28px; margin: 0 0 4px; }
 h2 { font-size: 22px; margin: 0 0 14px; }
 .muted { color: var(--muted); }
@@ -183,8 +188,71 @@ h2 { font-size: 22px; margin: 0 0 14px; }
 .empty { text-align: center; padding: 80px 20px; color: var(--muted); grid-column: 1 / -1; }
 
 .watch { display: grid; grid-template-columns: 1fr 360px; gap: 28px; align-items: start; }
-.player-wrap { background: #000; overflow: hidden; aspect-ratio: 16 / 9; }
-.player-wrap video { width: 100%; height: 100%; display: block; }
+.player-wrap { background: #000; overflow: hidden; aspect-ratio: 16 / 9; position: relative; }
+.player-wrap video { width: 100%; height: 100%; display: block; background: #000; }
+.player-shell { background: #000; }
+.player-status {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  padding: 8px 10px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #f5f5f5;
+  font-size: 14px;
+}
+.player-timeline {
+  position: relative;
+  height: 18px;
+  margin-top: 8px;
+  background: #1c1c1c;
+  cursor: pointer;
+}
+.player-bands, .player-played { position: absolute; inset: 0; }
+.player-band { position: absolute; top: 0; bottom: 0; background: rgba(245, 245, 245, 0.16); }
+.player-band.alt { background: rgba(245, 245, 245, 0.28); }
+.player-played { background: rgba(245, 245, 245, 0.55); mix-blend-mode: screen; pointer-events: none; }
+.player-tip {
+  position: absolute;
+  bottom: 22px;
+  transform: translateX(-50%);
+  padding: 4px 8px;
+  background: #f5f5f5;
+  color: #121212;
+  font-size: 13px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 2;
+}
+.player-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.player-btn, .player-select {
+  border: 1px solid var(--text);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.player-time, .player-category { color: var(--muted); font-size: 14px; }
+.player-category { margin-right: auto; }
+.player-shell:fullscreen {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 16px;
+  background: #000;
+}
+.player-shell:fullscreen .player-wrap { flex: 1; aspect-ratio: auto; }
+.chapter.active { border-color: var(--text); background: var(--text); color: var(--bg); }
 .chat-panel {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -225,6 +293,37 @@ h2 { font-size: 22px; margin: 0 0 14px; }
 
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 28px; margin-top: 28px; }
 
+.stats-range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  margin-top: 22px;
+}
+.stats-range label { display: grid; gap: 4px; color: var(--muted); font-size: 14px; }
+.stats-range input[type="date"] {
+  padding: 8px 10px;
+  border: 1px solid var(--text);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+.stats-range button {
+  border: 1px solid var(--text);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+.stats-range button:hover,
+.stats-range button.active { background: var(--text); color: var(--bg); }
+.stats-range #range-status { flex-basis: 100%; }
+
 .stat-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 18px; margin: 28px 0; }
 .stat-card { border-top: 1px solid var(--line); padding: 14px 0 0; }
 .stat-card .value { font-size: 32px; letter-spacing: 0.01em; }
@@ -252,6 +351,6 @@ table.rank img.emote { height: 28px; max-width: 84px; object-fit: contain; verti
   main { padding: 24px 16px 48px; }
   .site-header { padding: 16px; grid-template-columns: 1fr; justify-items: center; }
   .site-header nav, .header-actions { justify-self: center; }
-  .brand { order: -1; font-size: 30px; }
+  .brand { order: -1; font-size: 22px; letter-spacing: 0.04em; }
   .vod-grid { grid-template-columns: 1fr; gap: 28px; }
 }

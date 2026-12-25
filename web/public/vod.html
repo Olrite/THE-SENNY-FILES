@@ -3,13 +3,37 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>sk4.lol</title>
+    <title>THE SENNY FILES</title>
+    <meta name="description" content="Watch past broadcasts and view chat statistics. The archive of sennyk4's Twitch streams." />
+    <meta property="og:type" content="video.other" />
+    <meta property="og:site_name" content="THE SENNY FILES" />
+    <meta property="og:title" content="THE SENNY FILES" />
+    <meta property="og:description" content="Watch past broadcasts and view chat statistics. The archive of sennyk4's Twitch streams." />
+    <meta property="og:url" content="https://sk4.lol/vod" />
+    <meta property="og:image" content="https://sk4.lol/og.jpg" />
+    <meta property="og:image:width" content="400" />
+    <meta property="og:image:height" content="400" />
+    <meta property="og:image:alt" content="THE SENNY FILES" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="THE SENNY FILES" />
+    <meta name="twitter:description" content="Watch past broadcasts and view chat statistics. The archive of sennyk4's Twitch streams." />
+    <meta name="twitter:image" content="https://sk4.lol/og.jpg" />
     <script>
-      document.documentElement.dataset.theme = localStorage.getItem("sk4-theme") === "dark" ? "dark" : "light";
+      (function () {
+        try {
+          if (localStorage.getItem("sk4-theme-v") !== "2") {
+            localStorage.setItem("sk4-theme", "dark");
+            localStorage.setItem("sk4-theme-v", "2");
+          }
+          document.documentElement.dataset.theme = localStorage.getItem("sk4-theme") === "light" ? "light" : "dark";
+        } catch (e) {
+          document.documentElement.dataset.theme = "dark";
+        }
+      })();
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Text&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Text:ital@0;1&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -18,10 +42,10 @@
         <a href="/">VODs</a>
         <a href="/stats">Stats</a>
       </nav>
-      <a class="brand" href="/">sk4.lol</a>
+      <a class="brand" href="/">THE SENNY FILES</a>
       <div class="header-actions">
         <a class="live-pill" target="_blank" rel="noopener">LIVE</a>
-        <button class="theme-toggle" type="button">Dark</button>
+        <button class="theme-toggle" type="button">Light</button>
       </div>
     </header>
     <main>

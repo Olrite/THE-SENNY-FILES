@@ -14,8 +14,8 @@ function downscalePolicy(env) {
 
 /** Due date for a stored VOD that is still above the long-term resolution, or null if it won't be downscaled. */
 function downscaleDueAt(vod, policy) {
-  if (!vod.video_key || !vod.archived_at || vod.downscaled_at || !(vod.height > policy.height)) return null;
-  return new Date(Date.parse(vod.archived_at) + policy.afterDays * 86400000).toISOString();
+  if (!vod.video_key || !vod.created_at || vod.downscaled_at || !(vod.height > policy.height)) return null;
+  return new Date(Date.parse(vod.created_at) + policy.afterDays * 86400000).toISOString();
 }
 
 function withDownscale(vod, policy, now = Date.now()) {
@@ -33,6 +33,7 @@ export default {
       if (url.pathname.startsWith("/media/")) return await handleMedia(request, env, ctx, url);
       if (url.pathname.startsWith("/api/ingest/")) return await handleIngest(request, env, url);
       if (url.pathname.startsWith("/api/")) return await handleApi(request, env, url);
+      if (url.pathname === "/vod" || url.pathname === "/vod.html") return await handleVodPage(request, env, url);
       return env.ASSETS.fetch(request);
     } catch (err) {
       console.error(JSON.stringify({ message: "request failed", path: url.pathname, error: String(err?.stack || err) }));
@@ -40,6 +41,57 @@ export default {
     }
   },
 };
+
+const SHARE_DESCRIPTION = "Watch past broadcasts and view chat statistics. The archive of sennyk4's Twitch streams.";
+
+class ShareAttr {
+  constructor(value) {
+    this.value = value;
+  }
+  element(element) {
+    element.setAttribute("content", this.value);
+  }
+}
+
+class ShareTitle {
+  constructor(value) {
+    this.value = value;
+  }
+  element(element) {
+    element.setInnerContent(this.value);
+  }
+}
+
+/** Social crawlers do not run the VOD page script, so the share title is written into the HTML here. */
+async function handleVodPage(request, env, url) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405 });
+  }
+  const id = url.searchParams.get("id") || "";
+  let title = "THE SENNY FILES";
+  if (/^\d+$/.test(id)) {
+    const row = await env.DB.prepare("SELECT title FROM vods WHERE id = ?").bind(id).first();
+    if (row?.title) title = row.title;
+  }
+  const pageUrl = `${url.origin}/vod${id ? `?id=${encodeURIComponent(id)}` : ""}`;
+  const imageUrl = `${url.origin}/og.jpg`;
+  const asset = await env.ASSETS.fetch(new URL("/vod.html", url.origin));
+  const rewritten = new HTMLRewriter()
+    .on("title", new ShareTitle(title))
+    .on('meta[name="description"]', new ShareAttr(SHARE_DESCRIPTION))
+    .on('meta[property="og:title"]', new ShareAttr(title))
+    .on('meta[property="og:description"]', new ShareAttr(SHARE_DESCRIPTION))
+    .on('meta[property="og:url"]', new ShareAttr(pageUrl))
+    .on('meta[property="og:image"]', new ShareAttr(imageUrl))
+    .on('meta[name="twitter:title"]', new ShareAttr(title))
+    .on('meta[name="twitter:description"]', new ShareAttr(SHARE_DESCRIPTION))
+    .on('meta[name="twitter:image"]', new ShareAttr(imageUrl))
+    .transform(asset);
+  const headers = new Headers(rewritten.headers);
+  headers.set("content-type", "text/html; charset=utf-8");
+  headers.set("cache-control", "public, max-age=60");
+  return new Response(request.method === "HEAD" ? null : rewritten.body, { status: rewritten.status, headers });
+}
 
 function json(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
@@ -66,9 +118,15 @@ async function handleApi(request, env, url) {
   const cache = { "cache-control": "public, max-age=60" };
 
   if (url.pathname === "/api/vods") {
+    await backfillVodCategories(env);
     const page = Math.max(1, Number.parseInt(url.searchParams.get("page") || "1", 10) || 1);
     const q = (url.searchParams.get("q") || "").trim();
-    const where = q ? "WHERE v.title LIKE ?1 OR v.game LIKE ?1" : "";
+    const where = q
+      ? `WHERE v.title LIKE ?1 OR v.game LIKE ?1 OR EXISTS (
+           SELECT 1 FROM json_each(CASE WHEN json_valid(v.chapters) THEN v.chapters ELSE '[]' END)
+           WHERE json_extract(value, '$.game') LIKE ?1
+         )`
+      : "";
     const binds = q ? [`%${q}%`] : [];
     const total = await env.DB.prepare(`SELECT COUNT(*) AS n FROM vods v ${where}`).bind(...binds).first("n");
     const { results } = await env.DB.prepare(
@@ -121,46 +179,136 @@ async function handleApi(request, env, url) {
     return json({ live, stream: live ? sample : null }, 200, { "cache-control": "public, max-age=30" });
   }
 
-  if (url.pathname === "/api/stats") return json(await buildStats(env), 200, { "cache-control": "public, max-age=300" });
+  if (url.pathname === "/api/stats") {
+    const range = statsDateWindow(url);
+    if (range.error) return json({ error: range.error }, 400);
+    return json(await buildStats(env, range), 200, { "cache-control": "public, max-age=300" });
+  }
 
   return json({ error: "Not found" }, 404);
 }
 
-async function buildStats(env) {
+/** Inclusive local-date window. `tz` is `Date#getTimezoneOffset()` minutes. */
+function statsDateWindow(url) {
+  const from = url.searchParams.get("from") || "";
+  const to = url.searchParams.get("to") || "";
+  const tz = Number.parseInt(url.searchParams.get("tz") || "0", 10);
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+  if ((from && !dateRe.test(from)) || (to && !dateRe.test(to))) return { error: "Dates must be YYYY-MM-DD" };
+  if (!Number.isInteger(tz) || tz < -840 || tz > 840) return { error: "Invalid timezone" };
+  if (from && to && from > to) return { error: "From date must be on or before to date" };
+
+  const bound = (date, addDays) => {
+    const [year, month, day] = date.split("-").map(Number);
+    return new Date(Date.UTC(year, month - 1, day + addDays) + tz * 60000).toISOString();
+  };
+  return {
+    from: from || null,
+    to: to || null,
+    start: from ? bound(from, 0) : null,
+    end: to ? bound(to, 1) : null,
+  };
+}
+
+function dateClause(column, range, binds) {
+  const parts = [];
+  if (range.start) {
+    binds.push(range.start);
+    parts.push(`${column} >= ?`);
+  }
+  if (range.end) {
+    binds.push(range.end);
+    parts.push(`${column} < ?`);
+  }
+  return parts.length ? ` AND ${parts.join(" AND ")}` : "";
+}
+
+function bound(statement, binds) {
+  return binds.length ? statement.bind(...binds) : statement;
+}
+
+async function buildStats(env, range) {
   const ignored = ignoredChatters(env);
-  const [totals, chatTotals, topChatters, topEmotes, vods, streams] = await env.DB.batch([
-    env.DB.prepare(
+  const archivedBinds = [];
+  const archivedDates = dateClause("created_at", range, archivedBinds);
+  const chatBinds = [ignored];
+  const chatDates = dateClause("v.created_at", range, chatBinds);
+  const chatterBinds = [ignored];
+  const chatterDates = dateClause("v.created_at", range, chatterBinds);
+  const linkBinds = [ignored];
+  const linkDates = dateClause("v.created_at", range, linkBinds);
+  const mentionBinds = [ignored];
+  const mentionDates = dateClause("v.created_at", range, mentionBinds);
+  const emoterBinds = [ignored];
+  const emoterDates = dateClause("v.created_at", range, emoterBinds);
+  const emoteBinds = [];
+  const emoteDates = dateClause("v.created_at", range, emoteBinds);
+  const vodBinds = [];
+  const vodDates = dateClause("v.created_at", range, vodBinds);
+  const streamBinds = [];
+  const streamDates = dateClause("started_at", range, streamBinds);
+
+  const [totals, chatTotals, topChatters, topEmotes, topLinkChatters, topMentionChatters, topEmoteChatters, vods, streams, available] = await env.DB.batch([
+    bound(env.DB.prepare(
       `SELECT COUNT(*) AS vod_count, COALESCE(SUM(duration_seconds), 0) AS seconds_archived
-       FROM vods WHERE video_key IS NOT NULL`,
-    ),
+       FROM vods WHERE video_key IS NOT NULL${archivedDates}`,
+    ), archivedBinds),
     env.DB.prepare(
-      `SELECT COALESCE(SUM(message_count), 0) AS messages, COALESCE(SUM(bits), 0) AS bits,
-              (SELECT COUNT(DISTINCT user_login) FROM chatter_counts
-               WHERE user_login NOT IN (SELECT value FROM json_each(?1))) AS unique_chatters
-       FROM vod_chat_stats`,
-    ).bind(ignored),
+      `SELECT COALESCE(SUM(s.message_count), 0) AS messages, COALESCE(SUM(s.bits), 0) AS bits,
+              (SELECT COUNT(DISTINCT c.user_login) FROM chatter_counts c
+               JOIN vods cv ON cv.id = c.vod_id
+               WHERE c.user_login NOT IN (SELECT value FROM json_each(?1))${chatDates.replaceAll("v.created_at", "cv.created_at")}) AS unique_chatters
+       FROM vod_chat_stats s JOIN vods v ON v.id = s.vod_id
+       WHERE 1=1${chatDates}`,
+    ).bind(...chatBinds, ...chatBinds.slice(1)),
     env.DB.prepare(
-      `SELECT user_login, MAX(display_name) AS display_name, SUM(message_count) AS message_count,
+      `SELECT c.user_login, MAX(c.display_name) AS display_name, SUM(c.message_count) AS message_count,
               COUNT(*) AS streams_attended
-       FROM chatter_counts
-       WHERE user_login NOT IN (SELECT value FROM json_each(?1))
-       GROUP BY user_login ORDER BY message_count DESC LIMIT 25`,
-    ).bind(ignored),
+       FROM chatter_counts c JOIN vods v ON v.id = c.vod_id
+       WHERE c.user_login NOT IN (SELECT value FROM json_each(?1))${chatterDates}
+       GROUP BY c.user_login ORDER BY message_count DESC LIMIT 25`,
+    ).bind(...chatterBinds),
+    bound(env.DB.prepare(
+      `SELECT e.emote, MAX(e.emote_id) AS emote_id, SUM(e.use_count) AS use_count
+       FROM emote_counts e JOIN vods v ON v.id = e.vod_id
+       WHERE 1=1${emoteDates}
+       GROUP BY e.emote ORDER BY use_count DESC LIMIT 25`,
+    ), emoteBinds),
     env.DB.prepare(
-      `SELECT emote, MAX(emote_id) AS emote_id, SUM(use_count) AS use_count
-       FROM emote_counts GROUP BY emote ORDER BY use_count DESC LIMIT 25`,
-    ),
+      `SELECT c.user_login, MAX(c.display_name) AS display_name, SUM(c.link_count) AS link_count,
+              COUNT(*) AS streams_attended
+       FROM chatter_counts c JOIN vods v ON v.id = c.vod_id
+       WHERE c.link_count > 0 AND c.user_login NOT IN (SELECT value FROM json_each(?1))${linkDates}
+       GROUP BY c.user_login ORDER BY link_count DESC LIMIT 25`,
+    ).bind(...linkBinds),
     env.DB.prepare(
+      `SELECT c.user_login, MAX(c.display_name) AS display_name, SUM(c.mention_count) AS mention_count,
+              COUNT(*) AS streams_attended
+       FROM chatter_counts c JOIN vods v ON v.id = c.vod_id
+       WHERE c.mention_count > 0 AND c.user_login NOT IN (SELECT value FROM json_each(?1))${mentionDates}
+       GROUP BY c.user_login ORDER BY mention_count DESC LIMIT 25`,
+    ).bind(...mentionBinds),
+    env.DB.prepare(
+      `SELECT c.user_login, MAX(c.display_name) AS display_name, SUM(c.emote_count) AS emote_count,
+              COUNT(*) AS streams_attended
+       FROM chatter_counts c JOIN vods v ON v.id = c.vod_id
+       WHERE c.emote_count > 0 AND c.user_login NOT IN (SELECT value FROM json_each(?1))${emoterDates}
+       GROUP BY c.user_login ORDER BY emote_count DESC LIMIT 25`,
+    ).bind(...emoterBinds),
+    bound(env.DB.prepare(
       `SELECT v.id, v.title, v.game, v.chapters, v.created_at, v.duration_seconds,
               s.message_count, s.unique_chatters
        FROM vods v LEFT JOIN vod_chat_stats s ON s.vod_id = v.id
+       WHERE 1=1${vodDates}
        ORDER BY v.created_at DESC LIMIT 500`,
-    ),
-    env.DB.prepare(
+    ), vodBinds),
+    bound(env.DB.prepare(
       `SELECT stream_id, MIN(started_at) AS started_at, MAX(sampled_at) AS last_seen,
               MAX(viewer_count) AS peak_viewers, CAST(ROUND(AVG(viewer_count)) AS INTEGER) AS avg_viewers
-       FROM stream_samples GROUP BY stream_id ORDER BY started_at DESC LIMIT 100`,
-    ),
+       FROM stream_samples WHERE 1=1${streamDates}
+       GROUP BY stream_id ORDER BY started_at DESC LIMIT 500`,
+    ), streamBinds),
+    env.DB.prepare(`SELECT MIN(created_at) AS first, MAX(created_at) AS last FROM vods`),
   ]);
 
   const categorySeconds = new Map();
@@ -186,9 +334,14 @@ async function buildStats(env) {
     totals: { ...totals.results[0], ...chatTotals.results[0] },
     top_chatters: topChatters.results,
     top_emotes: topEmotes.results,
+    top_link_chatters: topLinkChatters.results,
+    top_mention_chatters: topMentionChatters.results,
+    top_emote_chatters: topEmoteChatters.results,
     categories,
     vods: vods.results,
     streams: streams.results,
+    range: { from: range.from, to: range.to },
+    available: available.results[0] || { first: null, last: null },
   };
 }
 
@@ -279,14 +432,32 @@ async function handleIngest(request, env, url) {
     return json({ ok: true });
   }
 
+  if (url.pathname === "/api/ingest/chat-backfill" && request.method === "GET") {
+    const { results } = await env.DB.prepare(
+      `SELECT id, duration_seconds, chat_key
+       FROM vods
+       WHERE video_key IS NOT NULL AND COALESCE(chat_stats_version, 0) < 2
+       ORDER BY created_at ASC`,
+    ).all();
+    return json({ vods: results });
+  }
+
+  const chatStatsMatch = /^\/api\/ingest\/vod\/(\d+)\/chat$/.exec(url.pathname);
+  if (chatStatsMatch && request.method === "POST") {
+    const body = await request.json();
+    const updated = await replaceChatStats(env, chatStatsMatch[1], body.chat, body.chat_key ?? null);
+    if (!updated) return json({ error: "VOD not archived" }, 404);
+    return json({ ok: true });
+  }
+
   if (url.pathname === "/api/ingest/downscale-candidates" && request.method === "GET") {
     const policy = downscalePolicy(env);
     const cutoff = new Date(Date.now() - policy.afterDays * 86400000).toISOString();
     const { results } = await env.DB.prepare(
-      `SELECT id, video_key, height, width, size_bytes, archived_at
+      `SELECT id, video_key, height, width, size_bytes, created_at
        FROM vods
-       WHERE video_key IS NOT NULL AND downscaled_at IS NULL AND height > ?1 AND archived_at <= ?2
-       ORDER BY archived_at ASC`,
+       WHERE video_key IS NOT NULL AND downscaled_at IS NULL AND height > ?1 AND created_at <= ?2
+       ORDER BY created_at ASC`,
     )
       .bind(policy.height, cutoff)
       .all();
@@ -316,6 +487,74 @@ async function handleIngest(request, env, url) {
   }
 
   return json({ error: "Not found" }, 404);
+}
+
+function chaptersFromTwitchVideo(video) {
+  const chapters = [];
+  for (const edge of video?.moments?.edges || []) {
+    const node = edge?.node;
+    const game = node?.details?.game?.displayName || node?.description;
+    if (!game) continue;
+    chapters.push({
+      game,
+      start_seconds: Math.round((node.positionMilliseconds || 0) / 1000),
+      length_seconds: Math.round((node.durationMilliseconds || 0) / 1000),
+    });
+  }
+  return chapters;
+}
+
+function primaryGame(video, chapters) {
+  if (chapters.length) {
+    return [...chapters].sort((a, b) => (b.length_seconds || 0) - (a.length_seconds || 0))[0].game;
+  }
+  return video?.game?.displayName || video?.game?.name || null;
+}
+
+/** Fill missing Twitch categories so the VOD search can match a stream by any category it used. */
+async function backfillVodCategories(env) {
+  const { results } = await env.DB.prepare(
+    `SELECT id FROM vods WHERE game IS NULL OR chapters IS NULL OR chapters = '[]'`,
+  ).all();
+  const ids = results.map((row) => String(row.id)).filter((id) => /^\d+$/.test(id));
+  for (let i = 0; i < ids.length; i += 8) {
+    const slice = ids.slice(i, i + 8);
+    const fields = slice.map((id, n) => `v${n}: video(id: "${id}") {
+      id
+      game { name displayName }
+      moments(first: 100, momentRequestType: VIDEO_CHAPTER_MARKERS) {
+        edges { node { description durationMilliseconds positionMilliseconds details { ... on GameChangeMomentDetails { game { displayName } } } } }
+      }
+    }`).join("\n");
+    try {
+      const upstream = await fetch("https://gql.twitch.tv/gql", {
+        method: "POST",
+        headers: { "Client-ID": TWITCH_WEB_CLIENT_ID, "Content-Type": "application/json" },
+        body: JSON.stringify({ query: `query { ${fields} }` }),
+      });
+      if (!upstream.ok) continue;
+      const payload = await upstream.json();
+      const statements = [];
+      for (let n = 0; n < slice.length; n++) {
+        const video = payload?.data?.[`v${n}`];
+        if (!video) continue;
+        const chapters = chaptersFromTwitchVideo(video);
+        const game = primaryGame(video, chapters);
+        if (!game && !chapters.length) continue;
+        statements.push(
+          env.DB.prepare(
+            `UPDATE vods SET
+               game = COALESCE(?, game),
+               chapters = CASE WHEN chapters IS NULL OR chapters = '[]' THEN ? ELSE chapters END
+             WHERE id = ?`,
+          ).bind(game, JSON.stringify(chapters), slice[n]),
+        );
+      }
+      if (statements.length) await env.DB.batch(statements);
+    } catch (err) {
+      console.error("vod category backfill failed", err);
+    }
+  }
 }
 
 function gameFromSamples(env, streamId) {
@@ -376,42 +615,80 @@ async function ingestVod(env, { vod, chat }) {
   const statements = [
     env.DB.prepare(
       `INSERT OR REPLACE INTO vods (id, stream_id, title, game, chapters, created_at, duration_seconds,
-         twitch_view_count, width, height, size_bytes, video_key, thumbnail_key, thumbnail_url, chat_key, archived_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`,
+         twitch_view_count, width, height, size_bytes, video_key, thumbnail_key, thumbnail_url, chat_key, archived_at,
+         chat_stats_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?)`,
     ).bind(
       String(vod.id), vod.stream_id ? String(vod.stream_id) : null, vod.title, game ?? null, JSON.stringify(chapters),
       vod.created_at, vod.duration_seconds | 0, vod.twitch_view_count ?? null, vod.width ?? null, vod.height ?? null,
       vod.size_bytes ?? null, vod.video_key, vod.thumbnail_key ?? null, vod.thumbnail_url ?? null, vod.chat_key ?? null,
+      chatStatsVersion(chat),
     ),
-    env.DB.prepare(`DELETE FROM chatter_counts WHERE vod_id = ?`).bind(String(vod.id)),
-    env.DB.prepare(`DELETE FROM emote_counts WHERE vod_id = ?`).bind(String(vod.id)),
   ];
-
-  if (chat) {
-    statements.push(
-      env.DB.prepare(
-        `INSERT OR REPLACE INTO vod_chat_stats (vod_id, message_count, unique_chatters, bits, timeline) VALUES (?, ?, ?, ?, ?)`,
-      ).bind(String(vod.id), chat.message_count | 0, chat.unique_chatters | 0, chat.bits | 0, JSON.stringify(chat.timeline || [])),
-    );
-    for (const c of chat.chatters || []) {
-      statements.push(
-        env.DB.prepare(
-          `INSERT OR REPLACE INTO chatter_counts (vod_id, user_login, display_name, message_count) VALUES (?, ?, ?, ?)`,
-        ).bind(String(vod.id), String(c.login).toLowerCase(), c.display_name || c.login, c.count | 0),
-      );
-    }
-    for (const e of chat.emotes || []) {
-      statements.push(
-        env.DB.prepare(`INSERT OR REPLACE INTO emote_counts (vod_id, emote, emote_id, use_count) VALUES (?, ?, ?, ?)`).bind(
-          String(vod.id), e.name, e.id ?? null, e.count | 0,
-        ),
-      );
-    }
-  }
+  statements.push(...chatStatStatements(env, String(vod.id), chat));
 
   for (let i = 0; i < statements.length; i += D1_BATCH_SIZE) {
     await env.DB.batch(statements.slice(i, i + D1_BATCH_SIZE));
   }
+}
+
+/** Version 2 means chatter rows include link, mention, and emote counts. Older archivers omit those fields. */
+function chatStatsVersion(chat) {
+  if (!chat) return 0;
+  const chatters = chat.chatters;
+  if (!Array.isArray(chatters)) return 0;
+  if ((chat.message_count | 0) > 0 && chatters.length === 0) return 0;
+  for (const c of chatters) {
+    if (!("links" in c) || !("mentions" in c) || !("emotes" in c)) return 0;
+  }
+  return 2;
+}
+
+function chatStatStatements(env, vodId, chat) {
+  const statements = [
+    env.DB.prepare(`DELETE FROM chatter_counts WHERE vod_id = ?`).bind(vodId),
+    env.DB.prepare(`DELETE FROM emote_counts WHERE vod_id = ?`).bind(vodId),
+  ];
+  if (!chat) return statements;
+  statements.push(
+    env.DB.prepare(
+      `INSERT OR REPLACE INTO vod_chat_stats (vod_id, message_count, unique_chatters, bits, timeline) VALUES (?, ?, ?, ?, ?)`,
+    ).bind(vodId, chat.message_count | 0, chat.unique_chatters | 0, chat.bits | 0, JSON.stringify(chat.timeline || [])),
+  );
+  for (const c of chat.chatters || []) {
+    statements.push(
+      env.DB.prepare(
+        `INSERT OR REPLACE INTO chatter_counts (vod_id, user_login, display_name, message_count, link_count, mention_count, emote_count)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        vodId, String(c.login).toLowerCase(), c.display_name || c.login, c.count | 0,
+        c.links | 0, c.mentions | 0, c.emotes | 0,
+      ),
+    );
+  }
+  for (const e of chat.emotes || []) {
+    statements.push(
+      env.DB.prepare(`INSERT OR REPLACE INTO emote_counts (vod_id, emote, emote_id, use_count) VALUES (?, ?, ?, ?)`).bind(
+        vodId, e.name, e.id ?? null, e.count | 0,
+      ),
+    );
+  }
+  return statements;
+}
+
+async function replaceChatStats(env, vodId, chat, chatKey) {
+  const vod = await env.DB.prepare(`SELECT id FROM vods WHERE id = ? AND video_key IS NOT NULL`).bind(vodId).first();
+  if (!vod || !chat) return false;
+  const statements = chatStatStatements(env, vodId, chat);
+  statements.push(
+    env.DB.prepare(
+      `UPDATE vods SET chat_key = COALESCE(?, chat_key), chat_stats_version = 2 WHERE id = ?`,
+    ).bind(chatKey, vodId),
+  );
+  for (let i = 0; i < statements.length; i += D1_BATCH_SIZE) {
+    await env.DB.batch(statements.slice(i, i + D1_BATCH_SIZE));
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------

@@ -37,11 +37,14 @@ function renderCards(stats) {
   document.getElementById("cards").replaceChildren(...cards.filter(Boolean));
 }
 
+const charts = {};
+
 function renderCharts(stats) {
   if (!window.Chart) return;
+  for (const chart of Object.values(charts)) chart.destroy();
 
   const streams = [...stats.streams].reverse().slice(-50);
-  new Chart(document.getElementById("viewers"), {
+  charts.viewers = new Chart(document.getElementById("viewers"), {
     type: "line",
     data: {
       labels: streams.map((s) => formatDate(s.started_at, { month: "short", day: "numeric" })),
@@ -54,7 +57,7 @@ function renderCharts(stats) {
   });
 
   const vods = stats.vods.filter((v) => v.message_count != null).reverse().slice(-50);
-  new Chart(document.getElementById("messages"), {
+  charts.messages = new Chart(document.getElementById("messages"), {
     type: "bar",
     data: {
       labels: vods.map((v) => formatDate(v.created_at, { month: "short", day: "numeric" })),
@@ -68,7 +71,7 @@ function renderCharts(stats) {
     },
   });
 
-  new Chart(document.getElementById("categories"), {
+  charts.categories = new Chart(document.getElementById("categories"), {
     type: "bar",
     data: {
       labels: stats.categories.map((c) => c.game),
@@ -106,14 +109,21 @@ function renderHeatmap(stats) {
   document.getElementById("heatmap").replaceChildren(...cells);
 }
 
+function chatterRows(rows, countKey) {
+  return (rows || []).map((c, i) =>
+    el("tr", {}, el("td", { class: "rank-n" }, i + 1), el("td", {}, c.display_name),
+      el("td", { class: "num" }, formatNumber(c[countKey])), el("td", { class: "num" }, formatNumber(c.streams_attended))),
+  );
+}
+
 function renderTables(stats) {
+  const ranged = stats.range?.from || stats.range?.to;
+  document.getElementById("chatters-title").textContent = ranged ? "Top chatters" : "Top chatters (all time)";
+  document.getElementById("emotes-title").textContent = ranged ? "Top emotes" : "Top emotes (all time)";
   rankTable(
     document.getElementById("chatters"),
     ["#", "Chatter", "Messages", "Streams"],
-    stats.top_chatters.map((c, i) =>
-      el("tr", {}, el("td", { class: "rank-n" }, i + 1), el("td", {}, c.display_name),
-        el("td", { class: "num" }, formatNumber(c.message_count)), el("td", { class: "num" }, formatNumber(c.streams_attended))),
-    ),
+    chatterRows(stats.top_chatters, "message_count"),
   );
   rankTable(
     document.getElementById("emotes"),
@@ -124,16 +134,113 @@ function renderTables(stats) {
         el("td", { class: "num" }, formatNumber(e.use_count))),
     ),
   );
+  rankTable(
+    document.getElementById("link-chatters"),
+    ["#", "Chatter", "Links", "Streams"],
+    chatterRows(stats.top_link_chatters, "link_count"),
+  );
+  rankTable(
+    document.getElementById("mention-chatters"),
+    ["#", "Chatter", "Mentions", "Streams"],
+    chatterRows(stats.top_mention_chatters, "mention_count"),
+  );
+  rankTable(
+    document.getElementById("emote-chatters"),
+    ["#", "Chatter", "Emotes", "Streams"],
+    chatterRows(stats.top_emote_chatters, "emote_count"),
+  );
 }
 
-try {
-  const stats = await api("/api/stats");
+function localDate(iso) {
+  const date = new Date(iso);
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function shiftDate(date, days) {
+  const next = new Date(`${date}T12:00:00`);
+  next.setDate(next.getDate() + days);
+  return localDate(next.toISOString());
+}
+
+const rangeForm = document.getElementById("range");
+const fromInput = document.getElementById("from");
+const toInput = document.getElementById("to");
+const rangeStatus = document.getElementById("range-status");
+const initial = new URLSearchParams(location.search);
+fromInput.value = initial.get("from") || "";
+toInput.value = initial.get("to") || "";
+
+function last30Range() {
+  const today = localDate(new Date().toISOString());
+  return { from: shiftDate(today, -29), to: today };
+}
+
+function setRangeStatus(text) {
+  rangeStatus.textContent = text || "";
+  rangeStatus.hidden = !text;
+}
+
+function highlightRangeButtons() {
+  const allTime = !fromInput.value && !toInput.value;
+  const last30 = last30Range();
+  const isLast30 = fromInput.value === last30.from && toInput.value === last30.to;
+  document.getElementById("range-all").classList.toggle("active", allTime);
+  document.getElementById("range-30").classList.toggle("active", isLast30);
+  document.getElementById("range-all").setAttribute("aria-pressed", allTime ? "true" : "false");
+  document.getElementById("range-30").setAttribute("aria-pressed", isLast30 ? "true" : "false");
+}
+
+function renderStats(stats) {
   renderCards(stats);
   renderCharts(stats);
   renderHeatmap(stats);
   renderTables(stats);
-} catch (err) {
-  console.error(err);
-  document.getElementById("cards").replaceChildren(el("div", { class: "muted" }, "Couldn't load stats. Try again in a moment."));
+  if (stats.available?.first) fromInput.min = toInput.min = localDate(stats.available.first);
+  if (stats.available?.last) fromInput.max = toInput.max = localDate(stats.available.last);
+  highlightRangeButtons();
+  const last30 = last30Range();
+  const preset = (!stats.range?.from && !stats.range?.to)
+    || (stats.range?.from === last30.from && stats.range?.to === last30.to);
+  setRangeStatus(preset ? "" : `${stats.range.from || "Start"} to ${stats.range.to || "today"}`);
 }
+
+async function loadStats() {
+  if (fromInput.value && toInput.value && fromInput.value > toInput.value) {
+    setRangeStatus("From date must be on or before to date.");
+    return;
+  }
+  const params = new URLSearchParams();
+  if (fromInput.value) params.set("from", fromInput.value);
+  if (toInput.value) params.set("to", toInput.value);
+  if (fromInput.value || toInput.value) params.set("tz", String(new Date().getTimezoneOffset()));
+  history.replaceState(null, "", params.toString() ? `?${params}` : location.pathname);
+  highlightRangeButtons();
+  setRangeStatus("Loading…");
+  try {
+    renderStats(await api(`/api/stats?${params}`));
+  } catch (err) {
+    console.error(err);
+    document.getElementById("cards").replaceChildren(el("div", { class: "muted" }, "Couldn't load stats. Try again in a moment."));
+  }
+}
+
+rangeForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  loadStats();
+});
+document.getElementById("range-all").addEventListener("click", () => {
+  fromInput.value = "";
+  toInput.value = "";
+  loadStats();
+});
+document.getElementById("range-30").addEventListener("click", () => {
+  const range = last30Range();
+  toInput.value = range.to;
+  fromInput.value = range.from;
+  loadStats();
+});
+
+loadStats();
 initLivePill();

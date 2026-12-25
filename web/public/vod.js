@@ -1,4 +1,5 @@
 import { api, el, formatDate, formatDuration, formatNumber, initLivePill, mediaUrl, emoteUrl, themeColors } from "./common.js";
+import { canTranscode, startTranscode } from "./vod-transcode.js";
 
 const MAX_CHAT_LINES = 150;
 
@@ -18,18 +19,246 @@ function seek(seconds) {
   playback.seek(seconds);
 }
 
+const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const QUALITY_HEIGHTS = [720, 480, 360];
+
+function savedSpeed() {
+  const value = Number(localStorage.getItem("sk4-vod-speed"));
+  return SPEEDS.includes(value) ? value : 1;
+}
+
+function qualityOptions(sourceHeight) {
+  const options = [{ id: "source", label: sourceHeight ? `${sourceHeight}p` : "Source", height: null }];
+  if (!canTranscode()) return options;
+  for (const height of QUALITY_HEIGHTS) {
+    if (!sourceHeight || height < sourceHeight) options.push({ id: String(height), label: `${height}p`, height });
+  }
+  return options;
+}
+
+function chapterAt(chapters, time) {
+  let current = null;
+  for (const chapter of chapters || []) {
+    if (chapter.start_seconds <= time) current = chapter;
+    else break;
+  }
+  return current;
+}
+
 function useNativePlayer(vod, startAt, onError) {
-  const video = el("video", { controls: true, preload: "metadata", playsinline: true, poster: mediaUrl(vod.thumbnail_key) || vod.thumbnail_url });
-  video.addEventListener("timeupdate", () => emit("tick"));
-  video.addEventListener("seeked", () => emit("seek"));
-  video.addEventListener("error", onError, { once: true });
-  if (startAt > 0) video.addEventListener("loadedmetadata", () => { video.currentTime = startAt; }, { once: true });
-  video.src = mediaUrl(vod.video_key);
-  playerWrap.replaceChildren(video);
-  playback = {
-    time: () => video.currentTime,
-    seek: (s) => { video.currentTime = s; video.play().catch(() => {}); },
+  const shell = el("div", { class: "player-shell" });
+  const video = el("video", { preload: "metadata", playsinline: true, poster: mediaUrl(vod.thumbnail_key) || vod.thumbnail_url });
+  const status = el("div", { class: "player-status", hidden: true });
+  const timeline = el("div", { class: "player-timeline", role: "slider", tabindex: "0", "aria-label": "Seek" });
+  const bands = el("div", { class: "player-bands" });
+  const played = el("div", { class: "player-played" });
+  const tip = el("div", { class: "player-tip", hidden: true });
+  timeline.append(bands, played, tip);
+
+  const playButton = el("button", { type: "button", class: "player-btn", "aria-label": "Play" }, "Play");
+  const timeLabel = el("span", { class: "player-time" }, "0:00 / 0:00");
+  const categoryLabel = el("span", { class: "player-category" });
+  const speedSelect = el("select", { class: "player-select", "aria-label": "Playback speed" });
+  for (const speed of SPEEDS) speedSelect.append(el("option", { value: String(speed) }, `${speed}x`));
+  speedSelect.value = String(savedSpeed());
+  const qualitySelect = el("select", { class: "player-select", "aria-label": "Video quality" });
+  const qualities = qualityOptions(vod.height);
+  for (const quality of qualities) qualitySelect.append(el("option", { value: quality.id }, quality.label));
+  const savedQuality = localStorage.getItem("sk4-vod-quality");
+  if (qualities.some((quality) => quality.id === savedQuality)) qualitySelect.value = savedQuality;
+  const fullscreenButton = el("button", { type: "button", class: "player-btn", "aria-label": "Fullscreen" }, "Full");
+  const controls = el("div", { class: "player-controls" }, playButton, timeLabel, categoryLabel, speedSelect, qualitySelect, fullscreenButton);
+
+  const parent = playerWrap.parentElement;
+  const next = playerWrap.nextSibling;
+  playerWrap.replaceChildren(video, status);
+  shell.append(playerWrap, timeline, controls);
+  parent.insertBefore(shell, next);
+
+  const chapters = vod.chapters || [];
+  const duration = () => vod.duration_seconds || video.duration || 0;
+  let timelineOffset = 0;
+  let transcode = null;
+  let transcodeAbort = null;
+  let switching = false;
+  let failed = false;
+
+  const currentTime = () => timelineOffset + (video.currentTime || 0);
+  const setStatus = (text) => {
+    status.hidden = !text;
+    status.textContent = text || "";
   };
+
+  const renderTimeline = () => {
+    const total = duration();
+    bands.replaceChildren(...chapters.map((chapter, index) => {
+      const next = chapters[index + 1]?.start_seconds ?? total;
+      const left = total ? (chapter.start_seconds / total) * 100 : 0;
+      const width = total ? (Math.max(0, next - chapter.start_seconds) / total) * 100 : 0;
+      return el("span", {
+        class: `player-band${index % 2 ? " alt" : ""}`,
+        style: `left:${left}%;width:${width}%`,
+        title: `${formatDuration(chapter.start_seconds)} · ${chapter.game}`,
+      });
+    }));
+  };
+
+  const syncControls = () => {
+    const time = currentTime();
+    const total = duration();
+    playButton.textContent = video.paused ? "Play" : "Pause";
+    timeLabel.textContent = `${formatDuration(time)} / ${formatDuration(total)}`;
+    played.style.width = `${total ? Math.min(100, (time / total) * 100) : 0}%`;
+    const chapter = chapterAt(chapters, time);
+    categoryLabel.textContent = chapter ? chapter.game : "";
+    document.querySelectorAll("#chapters .chapter").forEach((button) => {
+      button.classList.toggle("active", chapter && button.dataset.start === String(chapter.start_seconds));
+    });
+  };
+
+  const seekTo = (seconds, resume = true) => {
+    const target = Math.max(0, Math.min(duration() || seconds, seconds));
+    if (transcode || qualitySelect.value !== "source") {
+      switchQuality(qualitySelect.value, target, resume || !video.paused);
+      return;
+    }
+    video.currentTime = target;
+    if (resume) video.play().catch(() => {});
+    emit("seek");
+  };
+
+  const stopTranscode = () => {
+    transcodeAbort?.abort();
+    transcodeAbort = null;
+    transcode?.stop();
+    transcode = null;
+    timelineOffset = 0;
+  };
+
+  const playSource = (at, resume) => {
+    stopTranscode();
+    video.src = mediaUrl(vod.video_key);
+    const apply = () => {
+      video.playbackRate = Number(speedSelect.value) || 1;
+      if (at > 0) video.currentTime = at;
+      if (resume) video.play().catch(() => {});
+      syncControls();
+      emit("seek");
+    };
+    if (video.readyState >= 1) apply();
+    else video.addEventListener("loadedmetadata", apply, { once: true });
+  };
+
+  const switchQuality = async (qualityId, at, resume) => {
+    const quality = qualities.find((item) => item.id === qualityId) || qualities[0];
+    localStorage.setItem("sk4-vod-quality", quality.id);
+    if (!quality.height) {
+      playSource(at, resume);
+      return;
+    }
+    switching = true;
+    stopTranscode();
+    setStatus(`Transcoding ${quality.label} in your browser…`);
+    const abort = new AbortController();
+    transcodeAbort = abort;
+    try {
+      const session = await startTranscode({
+        url: mediaUrl(vod.video_key),
+        video,
+        targetHeight: quality.height,
+        startAt: at,
+        duration: duration(),
+        signal: abort.signal,
+        onStatus: setStatus,
+      });
+      if (abort.signal.aborted) {
+        session.stop();
+        return;
+      }
+      transcode = session;
+      timelineOffset = session.timelineOffset;
+      video.playbackRate = Number(speedSelect.value) || 1;
+      if (resume) video.play().catch(() => {});
+      syncControls();
+      emit("seek");
+    } catch (err) {
+      if (abort.signal.aborted) return;
+      setStatus("Couldn't transcode that quality, so the archived copy is playing instead.");
+      qualitySelect.value = "source";
+      playSource(at, resume);
+    } finally {
+      switching = false;
+    }
+  };
+
+  video.addEventListener("timeupdate", () => { syncControls(); emit("tick"); });
+  video.addEventListener("seeked", () => { syncControls(); emit("seek"); });
+  video.addEventListener("play", syncControls);
+  video.addEventListener("pause", syncControls);
+  video.addEventListener("error", () => {
+    if (failed || switching) return;
+    if (qualitySelect.value !== "source") {
+      setStatus("The lower-quality stream failed, so the archived copy is playing instead.");
+      qualitySelect.value = "source";
+      playSource(currentTime(), !video.paused);
+      return;
+    }
+    failed = true;
+    onError();
+  });
+
+  playButton.addEventListener("click", () => {
+    if (video.paused) video.play().catch(() => {});
+    else video.pause();
+  });
+  speedSelect.addEventListener("change", () => {
+    const speed = Number(speedSelect.value) || 1;
+    video.playbackRate = speed;
+    localStorage.setItem("sk4-vod-speed", String(speed));
+  });
+  qualitySelect.addEventListener("change", () => {
+    switchQuality(qualitySelect.value, currentTime(), !video.paused);
+  });
+  fullscreenButton.addEventListener("click", () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else shell.requestFullscreen?.();
+  });
+
+  const seekFromPointer = (event) => {
+    const rect = timeline.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    seekTo(ratio * duration());
+  };
+  timeline.addEventListener("click", seekFromPointer);
+  timeline.addEventListener("mousemove", (event) => {
+    const rect = timeline.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    const time = ratio * duration();
+    const chapter = chapterAt(chapters, time);
+    tip.hidden = false;
+    tip.style.left = `${ratio * 100}%`;
+    tip.textContent = chapter ? `${formatDuration(time)} · ${chapter.game}` : formatDuration(time);
+  });
+  timeline.addEventListener("mouseleave", () => { tip.hidden = true; });
+  timeline.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowRight") seekTo(currentTime() + 5);
+    if (event.key === "ArrowLeft") seekTo(currentTime() - 5);
+  });
+  shell.addEventListener("keydown", (event) => {
+    if (event.target.closest("select, button, .player-timeline")) return;
+    if (event.key === " " || event.key === "k") {
+      event.preventDefault();
+      playButton.click();
+    }
+  });
+  shell.tabIndex = 0;
+
+  renderTimeline();
+  playback = { time: currentTime, seek: (seconds) => seekTo(seconds) };
+  const initialQuality = qualitySelect.value;
+  if (initialQuality !== "source") switchQuality(initialQuality, startAt, false);
+  else playSource(startAt, false);
+  video.playbackRate = Number(speedSelect.value) || 1;
 }
 
 function loadTwitchEmbed() {
@@ -124,7 +353,7 @@ async function loadVod() {
     return;
   }
 
-  document.title = `${vod.title} · sk4.lol`;
+  document.title = `${vod.title} · THE SENNY FILES`;
   document.getElementById("title").textContent = vod.title;
   showDownscaleNotice(vod);
 
@@ -132,6 +361,8 @@ async function loadVod() {
   if (vod.video_key) {
     useNativePlayer(vod, startAt, () => {
       setSourceNote("The archived copy couldn't be loaded, so this is playing from Twitch.");
+      const shell = playerWrap.parentElement;
+      if (shell?.classList.contains("player-shell")) shell.replaceWith(playerWrap);
       useTwitchPlayer(vod, playback.time() || startAt);
     });
   } else {
@@ -150,8 +381,8 @@ async function loadVod() {
   document.getElementById("meta").replaceChildren(...meta.filter(Boolean));
 
   document.getElementById("chapters").replaceChildren(
-    ...(vod.chapters.length > 1 ? vod.chapters : []).map((ch) =>
-      el("button", { class: "chapter", onclick: () => seek(ch.start_seconds) }, `${formatDuration(ch.start_seconds)} · ${ch.game}`),
+    ...(vod.chapters || []).map((ch) =>
+      el("button", { class: "chapter", "data-start": String(ch.start_seconds), onclick: () => seek(ch.start_seconds) }, `${formatDuration(ch.start_seconds)} · ${ch.game}`),
     ),
   );
 

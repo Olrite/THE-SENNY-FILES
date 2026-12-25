@@ -35,7 +35,7 @@ Measured on sennyk4's VODs, 1080p60 is about **3.4 GB per hour** (≈14 GB for a
 | B2 → Cloudflare bandwidth | Free |
 | VPS | ~$4–6/mo |
 
-New archives are kept at 1080p for 90 days, then re-encoded to 720p, which cuts each VOD's storage by roughly half from that point on.
+Archives are kept at 1080p until 90 days after the stream date, then re-encoded to 720p, which cuts each VOD's storage by roughly half from that point on.
 
 ## Setup
 
@@ -84,9 +84,10 @@ On first start (`BACKFILL=true`) it archives every past broadcast still on Twitc
 ## How it works
 
 - **Video**: `yt-dlp` picks the best rendition at or below `MAX_HEIGHT` (1080p60 for sennyk4), then `ffmpeg` remuxes it with `+faststart` so browsers can seek immediately. Nothing is re-encoded at archive time.
-- **Long-term resolution**: 90 days after a VOD is archived (`archived_at`), the archiver downloads it from B2, re-encodes it to 720p (keeping the frame rate), uploads the smaller file over the original, and records the new size. Starting 7 days before that date, the grid and the VOD page show a notice. `DOWNSCALE_AFTER_DAYS`, `DOWNSCALE_NOTICE_DAYS`, and `DOWNSCALE_HEIGHT` in `wrangler.jsonc` control the notice; the archiver's `DOWNSCALE_AFTER_DAYS` and `DOWNSCALE_HEIGHT` must match. The VPS disk needs room for the original plus the 720p copy while this runs.
+- **Long-term resolution**: 90 days after the stream date (`created_at`), the archiver downloads the archived file from B2, re-encodes it to 720p (keeping the frame rate), uploads the smaller file over the original, and records the new size. Starting 7 days before that date, the grid and the VOD page show a notice. A broadcast that is already older than 90 days when it is archived is re-encoded on the next archiver pass. `DOWNSCALE_AFTER_DAYS`, `DOWNSCALE_NOTICE_DAYS`, and `DOWNSCALE_HEIGHT` in `wrangler.jsonc` control the notice; the archiver's `DOWNSCALE_AFTER_DAYS` and `DOWNSCALE_HEIGHT` must match. The VPS disk needs room for the original plus the 720p copy while this runs.
 - **Chat**: `TwitchDownloaderCLI chatdownload` fetches the full chat. The raw JSON is kept gzipped in B2, and a compact replay file is generated for the player. Twitch, 7TV and BTTV emotes are recognized.
-- **Stats**: per-VOD chatter and emote counts plus a per-minute message timeline are stored in D1. Live viewer counts are sampled while sennyk4 is live. The stats page aggregates these into leaderboards, viewer and message charts, category totals and a weekday/hour schedule heatmap.
+- **Stats**: per-VOD chatter and emote counts plus a per-minute message timeline are stored in D1. Each chatter row also records links sent, `@sennyk4` mentions, and emotes used. Archives saved before those counts existed are recomputed from the stored raw chat. Live viewer counts are sampled while sennyk4 is live. The stats page aggregates these into leaderboards, viewer and message charts, category totals and a weekday/hour schedule heatmap. Visitors can limit that page to a from/to stream-date range.
+- **Search**: the VOD search matches titles and Twitch categories. A broadcast matches if any of its category chapters match, so a stream that switched games still shows up for each category it used.
 - **Not-yet-archived VODs**: on every check the archiver sends the site the full list of VODs on Twitch, so new broadcasts appear in the grid immediately with an "On Twitch" badge and play in Twitch's embedded player. Once archived, they switch to the archived copy with chat replay. If an archived file ever fails to load, the page falls back to Twitch's player. Unarchived entries are removed once Twitch deletes the VOD; archived VODs are kept permanently. Twitch's embed only works on the domain the page is served from (and `localhost`, not `127.0.0.1`, during development).
 - **Retries**: failures are retried on later passes, up to `MAX_ATTEMPTS` times per VOD, tracked in `data/state.db`.
 - **Bots** listed in `IGNORED_CHATTERS` (`wrangler.jsonc`) are excluded from chatter leaderboards.

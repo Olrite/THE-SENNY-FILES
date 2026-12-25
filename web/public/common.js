@@ -1,9 +1,23 @@
 export const CHANNEL = "sennyk4";
 
 const THEME_KEY = "sk4-theme";
+const THEME_VERSION_KEY = "sk4-theme-v";
+const THEME_VERSION = "2";
 
 export function currentTheme() {
-  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+}
+
+export function preferredTheme() {
+  try {
+    if (localStorage.getItem(THEME_VERSION_KEY) !== THEME_VERSION) {
+      localStorage.setItem(THEME_KEY, "dark");
+      localStorage.setItem(THEME_VERSION_KEY, THEME_VERSION);
+    }
+    return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
 }
 
 export function themeColors() {
@@ -24,7 +38,7 @@ export function initTheme() {
     localStorage.setItem(THEME_KEY, theme);
     if (button) button.textContent = theme === "dark" ? "Light" : "Dark";
   };
-  apply(currentTheme());
+  apply(preferredTheme());
   button?.addEventListener("click", () => {
     apply(currentTheme() === "dark" ? "light" : "dark");
     location.reload();
@@ -75,7 +89,7 @@ export function emoteUrl(ref) {
   const [provider, id] = ref.includes(":") ? ref.split(":", 2) : ["twitch", ref];
   if (provider === "7tv") return `https://cdn.7tv.app/emote/${encodeURIComponent(id)}/2x.webp`;
   if (provider === "bttv") return `https://cdn.betterttv.net/emote/${encodeURIComponent(id)}/2x`;
-  const tone = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  const tone = document.documentElement.dataset.theme === "light" ? "light" : "dark";
   return `https://static-cdn.jtvnw.net/emoticons/v2/${encodeURIComponent(id)}/default/${tone}/2.0`;
 }
 

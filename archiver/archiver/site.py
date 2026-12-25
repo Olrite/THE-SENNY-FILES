@@ -28,6 +28,19 @@ class SiteClient:
         res = self.session.post(f"{self.base_url}/api/ingest/vod", json=payload, timeout=120)
         res.raise_for_status()
 
+    def chat_backfill(self) -> list:
+        res = self.session.get(f"{self.base_url}/api/ingest/chat-backfill", timeout=30)
+        res.raise_for_status()
+        return res.json().get("vods") or []
+
+    def post_chat_stats(self, vod_id: str, chat: dict, chat_key: str | None) -> None:
+        res = self.session.post(
+            f"{self.base_url}/api/ingest/vod/{vod_id}/chat",
+            json={"chat": chat, "chat_key": chat_key},
+            timeout=120,
+        )
+        res.raise_for_status()
+
     def downscale_candidates(self) -> dict:
         res = self.session.get(f"{self.base_url}/api/ingest/downscale-candidates", timeout=30)
         res.raise_for_status()
