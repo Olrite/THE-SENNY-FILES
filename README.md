@@ -90,6 +90,7 @@ On first start (`BACKFILL=true`) it archives every past broadcast still on Twitc
 - **Search**: the VOD search matches titles and Twitch categories. A broadcast matches if any of its category chapters match, so a stream that switched games still shows up for each category it used.
 - **Not-yet-archived VODs**: on every check the archiver sends the site the full list of VODs on Twitch, so new broadcasts appear in the grid immediately with an "On Twitch" badge and play in Twitch's embedded player. Once archived, they switch to the archived copy with chat replay. If an archived file ever fails to load, the page falls back to Twitch's player. Unarchived entries are removed once Twitch deletes the VOD; archived VODs are kept permanently. Twitch's embed only works on the domain the page is served from (and `localhost`, not `127.0.0.1`, during development).
 - **Retries**: failures are retried on later passes, up to `MAX_ATTEMPTS` times per VOD, tracked in `data/state.db`.
+- **Admin dashboard**: `/admin` is not linked from the public site. It is locked with `ADMIN_PASSWORD`, and can also sit behind Cloudflare Access. After sign-in it shows VPS and archiver status, D1 table counts, archive totals, the current task, recent transfers, and errors. The archiver posts that status to `/api/ingest/status`.
 - **Bots** listed in `IGNORED_CHATTERS` (`wrangler.jsonc`) are excluded from chatter leaderboards.
 
 Removing a VOD: call `DELETE /api/ingest/vod/<id>` with the ingest token, then delete `vods/<id>/` from B2.

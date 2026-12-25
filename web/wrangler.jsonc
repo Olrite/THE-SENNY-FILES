@@ -6,13 +6,14 @@
   "workers_dev": true,
   "preview_urls": true,
   "routes": [
-    { "pattern": "sk4.lol", "custom_domain": true }
+    { "pattern": "sk4.lol", "custom_domain": true },
+    { "pattern": "senny.olrite.dev", "custom_domain": true }
   ],
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
     "html_handling": "drop-trailing-slash",
-    "run_worker_first": ["/api/*", "/media/*", "/vod", "/vod.html"]
+    "run_worker_first": ["/api/*", "/media/*", "/vod", "/vod.html", "/", "/index.html", "/stats", "/stats.html", "/admin", "/admin.html"]
   },
   "d1_databases": [
     {
@@ -36,6 +37,10 @@
   // Secrets (set with `npx wrangler secret put <NAME>`):
   //   B2_ACCESS_KEY_ID, B2_SECRET_ACCESS_KEY  - read-only B2 application key for the bucket
   //   INGEST_TOKEN                            - long random string shared with the archiver
+  //   ADMIN_PASSWORD                          - password for the private /admin dashboard
+  //   ADMIN_SESSION_SECRET                    - random string used to sign admin session cookies
+  // Optional Cloudflare Access, if /admin is also placed behind an Access application:
+  //   CF_ACCESS_TEAM_DOMAIN, CF_ACCESS_AUD
   "observability": {
     "enabled": true,
     "traces": { "enabled": true }

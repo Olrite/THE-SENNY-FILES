@@ -49,3 +49,7 @@ class SiteClient:
     def mark_downscaled(self, vod_id: str, info: dict) -> None:
         res = self.session.post(f"{self.base_url}/api/ingest/vod/{vod_id}/downscaled", json=info, timeout=30)
         res.raise_for_status()
+
+    def post_status(self, payload: dict) -> None:
+        res = self.session.post(f"{self.base_url}/api/ingest/status", json=payload, timeout=30)
+        res.raise_for_status()

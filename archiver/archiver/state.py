@@ -39,3 +39,13 @@ class State:
         with self.lock:
             self.db.execute("DELETE FROM attempts WHERE vod_id = ?", (vod_id,))
             self.db.commit()
+
+    def failures(self) -> list:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT vod_id, attempts, last_error, updated_at FROM attempts ORDER BY updated_at DESC LIMIT 30"
+            ).fetchall()
+        return [
+            {"id": row[0], "attempts": row[1], "error": row[2] or "", "updated_at": row[3]}
+            for row in rows
+        ]

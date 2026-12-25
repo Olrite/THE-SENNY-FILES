@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Admin · THE SENNY FILES</title>
+    <script>
+      (function () {
+        try {
+          if (localStorage.getItem("sk4-theme-v") !== "2") {
+            localStorage.setItem("sk4-theme", "dark");
+            localStorage.setItem("sk4-theme-v", "2");
+          }
+          document.documentElement.dataset.theme = localStorage.getItem("sk4-theme") === "light" ? "light" : "dark";
+        } catch (e) {
+          document.documentElement.dataset.theme = "dark";
+        }
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Text:ital@0;1&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <nav>
+        <a href="/">VODs</a>
+        <a href="/stats">Stats</a>
+      </nav>
+      <a class="brand" href="/">THE SENNY FILES</a>
+      <div class="header-actions">
+        <button class="theme-toggle" type="button">Light</button>
+        <button class="btn" type="button" id="admin-logout">Log out</button>
+      </div>
+    </header>
+    <main>
+      <div class="toolbar">
+        <div>
+          <h1>Admin</h1>
+          <div class="muted" id="admin-updated">Loading dashboard…</div>
+        </div>
+      </div>
+      <div class="stat-cards" id="admin-cards"></div>
+      <section class="admin-section">
+        <h2>VPS</h2>
+        <div id="admin-vps" class="admin-kv"></div>
+      </section>
+      <section class="admin-section">
+        <h2>D1</h2>
+        <div id="admin-d1" class="admin-kv"></div>
+      </section>
+      <section class="admin-section">
+        <h2>Archive</h2>
+        <div id="admin-archive"></div>
+      </section>
+      <section class="admin-section">
+        <h2>Errors</h2>
+        <div id="admin-errors"></div>
+      </section>
+      <section class="admin-section">
+        <h2>Current tasks</h2>
+        <div id="admin-tasks"></div>
+      </section>
+      <section class="admin-section">
+        <h2>Downloads, uploads, and transfers</h2>
+        <div id="admin-transfers"></div>
+      </section>
+      <section class="admin-section">
+        <h2>Recent archives</h2>
+        <div id="admin-recent"></div>
+      </section>
+    </main>
+    <script type="module" src="/admin.js"></script>
+  </body>
+</html>

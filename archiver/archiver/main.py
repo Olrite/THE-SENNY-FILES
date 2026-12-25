@@ -14,9 +14,10 @@ from datetime import datetime, timezone
 
 from .chat import extract_chapters, fetch_third_party_emotes, process_chat
 from .config import Config
-from .download import download_chat, download_video, downscale_video, make_thumbnail, probe
+from .download import download_chat, download_video, downscale_video, make_thumbnail, probe, run
 from .site import SiteClient
 from .state import State
+from .status import StatusLogHandler, StatusReporter
 from .storage import B2Storage
 from .twitch import TwitchClient, parse_twitch_duration
 
@@ -42,6 +43,8 @@ class Archiver:
         self.live_stream = None
         self.live_lock = threading.Lock()
         self.started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.status = StatusReporter(self.site, self.state, self.config.data_dir, self.config.channel)
+        logging.getLogger().addHandler(StatusLogHandler(self.status))
         log.info("Watching %s (user id %s)", self.user["display_name"], self.user["id"])
 
     # -- live sampling -------------------------------------------------------
@@ -52,6 +55,7 @@ class Archiver:
                 stream = self.twitch.get_live_stream(self.user["id"])
                 with self.live_lock:
                     self.live_stream = stream
+                self.status.set_live(stream)
                 if stream:
                     self.site.post_sample({
                         "stream_id": stream["id"],
@@ -64,6 +68,7 @@ class Archiver:
                     log.info("Live: %s viewers, %s", stream["viewer_count"], stream.get("game_name"))
             except Exception:
                 log.exception("Live sample failed")
+                self.status.note_error("Live sample failed")
             time.sleep(self.config.poll_seconds)
 
     # -- VOD archiving -------------------------------------------------------
@@ -102,14 +107,18 @@ class Archiver:
                 continue
             pending.append(video)
         # Oldest first: Twitch expires the oldest VODs first.
-        return sorted(pending, key=lambda v: v["created_at"])
+        pending = sorted(pending, key=lambda v: v["created_at"])
+        self.status.set_queue(pending)
+        return pending
 
     def archive(self, video: dict, third_party: dict) -> None:
         vod_id = video["id"]
         workdir = self.config.data_dir / "work" / vod_id
         workdir.mkdir(parents=True, exist_ok=True)
         prefix = f"vods/{vod_id}"
-        log.info("Archiving VOD %s: %s", vod_id, video["title"])
+        title = video["title"]
+        log.info("Archiving VOD %s: %s", vod_id, title)
+        self.status.set_task("archive", "Starting archive", vod_id, title, workdir)
 
         # Chat first: it's small, and if the VOD gets deleted mid-download we at least keep chat locally.
         chat_stats = None
@@ -123,6 +132,7 @@ class Archiver:
             if raw_chat_path.exists() and replay_path.exists() and raw_gz.exists():
                 log.info("Reusing chat already downloaded for %s", vod_id)
             else:
+                self.status.set_task("download", "Downloading chat", vod_id, title, workdir)
                 raw_chat_path = download_chat(vod_id, workdir)
             raw_chat = json.loads(raw_chat_path.read_text(encoding="utf-8"))
             chapters = extract_chapters(raw_chat, duration)
@@ -131,27 +141,47 @@ class Archiver:
             replay_path.write_text(json.dumps(replay, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
             with raw_chat_path.open("rb") as src, gzip.open(raw_gz, "wb") as dst:
                 shutil.copyfileobj(src, dst)
+            self.status.set_task("upload", "Uploading chat", vod_id, title, workdir)
             self.storage.upload(raw_gz, f"{prefix}/chat-raw.json.gz", "application/gzip")
             self.storage.upload(replay_path, f"{prefix}/chat.json", "application/json")
+            self.status.add_transfer("upload", vod_id, "Chat files", raw_gz.stat().st_size + replay_path.stat().st_size)
             chat_key = f"{prefix}/chat.json"
         except Exception:
             log.exception("Chat download failed for %s; archiving video without chat", vod_id)
+            self.status.note_error(f"Chat download failed for {vod_id}")
 
         video_path = workdir / "video.mp4"
+        reused = False
         if video_path.exists() and video_path.stat().st_size > 0:
-            log.info("Reusing video already downloaded for %s", vod_id)
-        else:
-            for partial in workdir.glob("raw.*"):
-                partial.unlink()
-            video_path = download_video(vod_id, workdir, self.config.max_height)
+            try:
+                probe(video_path)
+                reused = True
+                log.info("Reusing video already downloaded for %s", vod_id)
+            except Exception:
+                log.warning("Discarding incomplete video for %s", vod_id)
+                video_path.unlink(missing_ok=True)
+        if not reused:
+            raw = next((path for path in workdir.glob("raw.*") if path.is_file() and path.suffix == ".mp4" and path.stat().st_size > 0), None)
+            if raw:
+                self.status.set_task("remux", "Finishing video remux", vod_id, title, workdir)
+                run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(raw), "-c", "copy", "-movflags", "+faststart", str(video_path)])
+                raw.unlink()
+            else:
+                for partial in workdir.glob("raw.*"):
+                    partial.unlink()
+                self.status.set_task("download", "Downloading video", vod_id, title, workdir)
+                video_path = download_video(vod_id, workdir, self.config.max_height)
+                self.status.add_transfer("download", vod_id, "Video", video_path.stat().st_size)
         info = probe(video_path)
         thumb_path = workdir / "thumbnail.jpg"
         if not thumb_path.exists():
             thumb_path = make_thumbnail(video_path, info["duration"], workdir)
         size = video_path.stat().st_size
 
+        self.status.set_task("upload", "Uploading video", vod_id, title, workdir, size, size)
         self.storage.upload(thumb_path, f"{prefix}/thumbnail.jpg", "image/jpeg")
         self.storage.upload(video_path, f"{prefix}/video.mp4", "video/mp4")
+        self.status.add_transfer("upload", vod_id, "Video and thumbnail", size)
 
         self.site.post_vod({
             "vod": {
@@ -173,6 +203,8 @@ class Archiver:
             "chat": chat_stats,
         })
         log.info("Archived VOD %s (%.2f GB)", vod_id, size / 1024**3)
+        self.status.add_transfer("archive", vod_id, title, size)
+        self.status.clear_errors_for(vod_id)
         if self.config.delete_local_after_upload:
             shutil.rmtree(workdir, ignore_errors=True)
 
@@ -185,10 +217,13 @@ class Archiver:
         third_party = fetch_third_party_emotes(self.user["id"])
         for vod in stale:
             vod_id = str(vod["id"])
+            self.status.set_task("chat-stats", "Refreshing chat stats", vod_id)
             try:
                 self.refresh_chat_stats(vod, third_party)
+                self.status.add_transfer("chat-stats", vod_id, "Refreshed chat stats")
             except Exception:
                 log.exception("Chat stats refresh failed for %s", vod_id)
+                self.status.note_error(f"Chat stats refresh failed for {vod_id}")
 
     def refresh_chat_stats(self, vod: dict, third_party: dict) -> None:
         vod_id = str(vod["id"])
@@ -237,11 +272,13 @@ class Archiver:
             if self.state.attempts(key) >= self.config.max_attempts:
                 continue
             try:
+                self.status.set_task("downscale", f"Downscaling to {target}p", vod_id)
                 self.downscale(vod_id, vod["video_key"], target)
                 self.state.clear(key)
             except Exception as err:
                 log.exception("Failed to downscale VOD %s", vod_id)
                 self.state.record_failure(key, repr(err))
+                self.status.note_error(f"Failed to downscale VOD {vod_id}")
 
     def downscale(self, vod_id: str, video_key: str, height: int) -> None:
         workdir = self.config.data_dir / "work" / f"downscale-{vod_id}"
@@ -251,9 +288,12 @@ class Archiver:
         log.info("Downscaling VOD %s to %sp", vod_id, height)
         try:
             source = workdir / "source.mp4"
+            self.status.set_task("download", "Downloading archived video for downscale", vod_id, workdir=workdir)
             self.storage.download(video_key, source)
+            self.status.add_transfer("download", vod_id, "Archived video for downscale", source.stat().st_size)
             before = source.stat().st_size
             dest = workdir / "video.mp4"
+            self.status.set_task("downscale", f"Encoding {height}p", vod_id, workdir=workdir)
             downscale_video(source, dest, height)
             info = probe(dest)
             if not info["height"] or info["height"] > height:
@@ -261,16 +301,21 @@ class Archiver:
             size = dest.stat().st_size
             if size >= before:
                 raise RuntimeError(f"downscaled file ({size} bytes) is not smaller than the original ({before} bytes)")
+            self.status.set_task("upload", "Uploading downscaled video", vod_id, workdir=workdir, bytes_done=size, bytes_total=size)
             self.storage.upload(dest, video_key, "video/mp4")
             self.site.mark_downscaled(vod_id, {"width": info["width"], "height": info["height"], "size_bytes": size})
+            self.status.add_transfer("upload", vod_id, f"Downscaled to {info['height']}p", size)
+            self.status.clear_errors_for(vod_id)
             log.info("Downscaled VOD %s to %sp (%.2f GB -> %.2f GB)", vod_id, info["height"], before / 1024**3, size / 1024**3)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 
     def run(self):
         threading.Thread(target=self.sample_forever, name="sampler", daemon=True).start()
+        threading.Thread(target=self.status.loop, name="status", daemon=True).start()
         while True:
             try:
+                self.status.set_task("check", "Checking Twitch for new broadcasts")
                 pending = self.pending_vods()
                 if pending:
                     log.info("%d VOD(s) to archive", len(pending))
@@ -282,10 +327,16 @@ class Archiver:
                     except Exception as err:
                         log.exception("Failed to archive VOD %s", video["id"])
                         self.state.record_failure(video["id"], repr(err))
+                        self.status.note_error(f"Failed to archive VOD {video['id']}")
                 self.backfill_chat_stats()
                 self.downscale_due()
+                self.status.set_task("idle", "Waiting for the next Twitch check")
+                self.status.set_queue([])
             except Exception:
                 log.exception("VOD check failed")
+                self.status.note_error("VOD check failed")
+                self.status.set_task("error", "VOD check failed")
+            self.status.publish()
             time.sleep(self.config.vod_check_seconds)
 
 

@@ -3,7 +3,7 @@
 
 const MP4BOX_SRC = "https://cdn.jsdelivr.net/npm/mp4box@0.5.4/dist/mp4box.all.min.js";
 const MUXER_SRC = "https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.1/build/mp4-muxer.js";
-const FETCH_CHUNK = 2 * 1024 * 1024;
+const FETCH_CHUNK = 8 * 1024 * 1024;
 const BUFFER_AHEAD = 18;
 const QUALITY_BITRATE = { 720: 2_500_000, 480: 1_200_000, 360: 700_000 };
 
@@ -160,7 +160,10 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
     buffer.fileStart = fetchOffset;
     const next = mp4.appendBuffer(buffer);
     fetchOffset = typeof next === "number" ? next : fetchOffset + buffer.byteLength;
-    if (res.status === 200 || buffer.byteLength < FETCH_CHUNK) {
+    const contentRange = res.headers.get("content-range") || "";
+    const rangeEnd = /bytes \d+-(\d+)\/(\d+)/.exec(contentRange);
+    const reachedEnd = res.status === 200 || (rangeEnd && Number(rangeEnd[1]) + 1 >= Number(rangeEnd[2]));
+    if (reachedEnd) {
       fileEnded = true;
       mp4.flush();
     }
@@ -221,6 +224,8 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
 
   let timelineOffset = null;
   let encodedUntil = startAt;
+  let lastAudioTimestamp = -1;
+  let lastVideoTimestamp = -1;
   let muxerFailed = null;
   const pendingWrites = [];
   let nextWrite = 0;
@@ -299,7 +304,15 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
   const videoSamples = [];
   const audioSamples = [];
   let extractionDone = false;
+  // start() emits the opening samples immediately; seek() then restarts extraction.
+  // Ignore the pre-seek batch so timestamps stay in order.
+  let acceptSamples = false;
   mp4.onSamples = (id, _user, samples) => {
+    const last = samples[samples.length - 1];
+    if (!acceptSamples) {
+      if (last) mp4.releaseUsedSamples(id, last.number);
+      return;
+    }
     // Copy sample bytes before releaseUsedSamples reclaims the demuxer buffer.
     const copies = samples.map((sample) => ({
       is_sync: sample.is_sync,
@@ -310,13 +323,16 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
     }));
     if (id === videoTrack.id) videoSamples.push(...copies);
     else if (audioTrack && id === audioTrack.id) audioSamples.push(...copies);
-    const last = samples[samples.length - 1];
     if (last) mp4.releaseUsedSamples(id, last.number);
   };
 
   mp4.setExtractionOptions(videoTrack.id, null, { nbSamples: 24 });
   if (audioTrack) mp4.setExtractionOptions(audioTrack.id, null, { nbSamples: 48 });
   mp4.start();
+  // start() emits the opening samples before the seek. Drop those, then accept the seeked samples.
+  videoSamples.length = 0;
+  audioSamples.length = 0;
+  acceptSamples = true;
   // Seek after start so extraction begins at the keyframe for this timestamp.
   const seek = mp4.seek(Math.max(0, startAt), true);
   if (typeof seek === "number") fetchOffset = seek;
@@ -342,10 +358,14 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
 
         while (videoSamples.length && decoder.decodeQueueSize < 6 && encoder.encodeQueueSize < 6) {
           const sample = videoSamples.shift();
-          if (timelineOffset == null && sample.is_sync) timelineOffset = sample.cts / sample.timescale;
+          const timestamp = Math.round((sample.cts * 1e6) / sample.timescale);
+          if (timestamp <= lastVideoTimestamp) continue;
+          if (timelineOffset == null && !sample.is_sync) continue;
+          lastVideoTimestamp = timestamp;
+          if (timelineOffset == null) timelineOffset = sample.cts / sample.timescale;
           decoder.decode(new EncodedVideoChunk({
             type: sample.is_sync ? "key" : "delta",
-            timestamp: Math.round((sample.cts * 1e6) / sample.timescale),
+            timestamp,
             duration: Math.round((sample.duration * 1e6) / sample.timescale),
             data: sample.data instanceof Uint8Array ? sample.data : new Uint8Array(sample.data),
           }));
@@ -358,10 +378,13 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
           if (sampleTime > videoTime + 0.4 && !extractionDone) break;
           audioSamples.shift();
           if (timelineOffset != null && sampleTime + 0.05 < timelineOffset) continue;
+          const timestamp = Math.round((sample.cts * 1e6) / sample.timescale);
+          if (timestamp <= lastAudioTimestamp) continue;
+          lastAudioTimestamp = timestamp;
           muxer.addAudioChunkRaw(
             sample.data instanceof Uint8Array ? sample.data : new Uint8Array(sample.data),
             "key",
-            Math.round((sample.cts * 1e6) / sample.timescale),
+            timestamp,
             Math.round((sample.duration * 1e6) / sample.timescale),
           );
         }

@@ -27,6 +27,13 @@ function savedSpeed() {
   return SPEEDS.includes(value) ? value : 1;
 }
 
+function savedVolume() {
+  const raw = localStorage.getItem("sk4-vod-volume");
+  if (raw == null || raw === "") return 1;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 && value <= 1 ? value : 1;
+}
+
 function qualityOptions(sourceHeight) {
   const options = [{ id: "source", label: sourceHeight ? `${sourceHeight}p` : "Source", height: null }];
   if (!canTranscode()) return options;
@@ -48,16 +55,31 @@ function chapterAt(chapters, time) {
 function useNativePlayer(vod, startAt, onError) {
   const shell = el("div", { class: "player-shell" });
   const video = el("video", { preload: "metadata", playsinline: true, poster: mediaUrl(vod.thumbnail_key) || vod.thumbnail_url });
+  const freeze = el("canvas", { class: "player-freeze", hidden: true });
   const status = el("div", { class: "player-status", hidden: true });
   const timeline = el("div", { class: "player-timeline", role: "slider", tabindex: "0", "aria-label": "Seek" });
   const bands = el("div", { class: "player-bands" });
   const played = el("div", { class: "player-played" });
-  const tip = el("div", { class: "player-tip", hidden: true });
-  timeline.append(bands, played, tip);
+  const scrub = el("div", { class: "player-scrub", hidden: true });
+  const thumb = el("div", { class: "player-preview-thumb" });
+  const tipTime = el("div", { class: "player-preview-time" });
+  const tipGame = el("div", { class: "player-preview-game" });
+  const tip = el("div", { class: "player-tip", hidden: true }, thumb, tipTime, tipGame);
+  const marks = el("div", { class: "player-marks", hidden: true });
+  timeline.append(bands, played, scrub, tip);
 
   const playButton = el("button", { type: "button", class: "player-btn", "aria-label": "Play" }, "Play");
   const timeLabel = el("span", { class: "player-time" }, "0:00 / 0:00");
   const categoryLabel = el("span", { class: "player-category" });
+  const volumeButton = el("button", { type: "button", class: "player-btn", "aria-label": "Mute" }, "Mute");
+  const volumeSlider = el("input", {
+    type: "range",
+    class: "player-volume",
+    min: "0",
+    max: "1",
+    step: "0.05",
+    "aria-label": "Volume",
+  });
   const speedSelect = el("select", { class: "player-select", "aria-label": "Playback speed" });
   for (const speed of SPEEDS) speedSelect.append(el("option", { value: String(speed) }, `${speed}x`));
   speedSelect.value = String(savedSpeed());
@@ -67,12 +89,12 @@ function useNativePlayer(vod, startAt, onError) {
   const savedQuality = localStorage.getItem("sk4-vod-quality");
   if (qualities.some((quality) => quality.id === savedQuality)) qualitySelect.value = savedQuality;
   const fullscreenButton = el("button", { type: "button", class: "player-btn", "aria-label": "Fullscreen" }, "Full");
-  const controls = el("div", { class: "player-controls" }, playButton, timeLabel, categoryLabel, speedSelect, qualitySelect, fullscreenButton);
+  const controls = el("div", { class: "player-controls" }, playButton, timeLabel, volumeButton, volumeSlider, categoryLabel, speedSelect, qualitySelect, fullscreenButton);
 
   const parent = playerWrap.parentElement;
   const next = playerWrap.nextSibling;
-  playerWrap.replaceChildren(video, status);
-  shell.append(playerWrap, timeline, controls);
+  playerWrap.replaceChildren(video, freeze, status);
+  shell.append(playerWrap, timeline, marks, controls);
   parent.insertBefore(shell, next);
 
   const chapters = vod.chapters || [];
@@ -82,8 +104,21 @@ function useNativePlayer(vod, startAt, onError) {
   let transcodeAbort = null;
   let switching = false;
   let failed = false;
+  let heldTime = null;
+  let storyboard = null;
+  const poster = mediaUrl(vod.thumbnail_key) || vod.thumbnail_url || "";
 
-  const currentTime = () => timelineOffset + (video.currentTime || 0);
+  const currentTime = () => heldTime ?? timelineOffset + (video.currentTime || 0);
+  const showFreeze = () => {
+    if (!video.videoWidth || !video.videoHeight) return;
+    freeze.width = video.videoWidth;
+    freeze.height = video.videoHeight;
+    freeze.getContext("2d").drawImage(video, 0, 0, freeze.width, freeze.height);
+    freeze.hidden = false;
+  };
+  const hideFreeze = () => {
+    freeze.hidden = true;
+  };
   const setStatus = (text) => {
     status.hidden = !text;
     status.textContent = text || "";
@@ -101,6 +136,69 @@ function useNativePlayer(vod, startAt, onError) {
         title: `${formatDuration(chapter.start_seconds)} · ${chapter.game}`,
       });
     }));
+    const changes = chapters.filter((chapter, index) => index > 0 && chapter.start_seconds > 0);
+    marks.hidden = !changes.length || !total;
+    marks.replaceChildren(...changes.map((chapter) => {
+      const left = Math.max(0, Math.min(100, (chapter.start_seconds / total) * 100));
+      return el("button", {
+        type: "button",
+        class: "player-mark",
+        style: `left:${left}%`,
+        title: `${formatDuration(chapter.start_seconds)} · ${chapter.game}`,
+        "aria-label": `${chapter.game} at ${formatDuration(chapter.start_seconds)}`,
+        onclick: (event) => {
+          event.stopPropagation();
+          seekTo(chapter.start_seconds);
+        },
+      });
+    }));
+  };
+
+  const showThumb = (time) => {
+    if (!storyboard) {
+      thumb.hidden = !poster;
+      thumb.style.width = "";
+      thumb.style.height = "";
+      thumb.style.backgroundImage = poster ? `url("${poster}")` : "";
+      thumb.style.backgroundSize = "cover";
+      thumb.style.backgroundPosition = "center";
+      return;
+    }
+    const interval = storyboard.interval || (duration() / storyboard.count) || 1;
+    const frame = Math.max(0, Math.min(storyboard.count - 1, Math.floor(time / interval)));
+    const perImage = storyboard.rows * storyboard.cols;
+    const image = storyboard.images[Math.min(storyboard.images.length - 1, Math.floor(frame / perImage))];
+    const local = frame % perImage;
+    const col = local % storyboard.cols;
+    const row = Math.floor(local / storyboard.cols);
+    thumb.hidden = false;
+    thumb.style.width = `${storyboard.width}px`;
+    thumb.style.height = `${storyboard.height}px`;
+    thumb.style.backgroundImage = `url("${storyboard.base}${image}")`;
+    thumb.style.backgroundSize = `${storyboard.cols * storyboard.width}px ${storyboard.rows * storyboard.height}px`;
+    thumb.style.backgroundPosition = `${-col * storyboard.width}px ${-row * storyboard.height}px`;
+  };
+
+  const showHover = (event) => {
+    const rect = timeline.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    const time = ratio * duration();
+    const chapter = chapterAt(chapters, time);
+    scrub.hidden = false;
+    scrub.style.left = `${ratio * 100}%`;
+    tip.hidden = false;
+    tipTime.textContent = formatDuration(time);
+    tipGame.textContent = chapter ? chapter.game : "";
+    tipGame.hidden = !chapter;
+    showThumb(time);
+    const half = tip.offsetWidth / 2;
+    const x = Math.max(half, Math.min(rect.width - half, ratio * rect.width));
+    tip.style.left = `${x}px`;
+  };
+
+  const hideHover = () => {
+    scrub.hidden = true;
+    tip.hidden = true;
   };
 
   const syncControls = () => {
@@ -153,12 +251,18 @@ function useNativePlayer(vod, startAt, onError) {
     const quality = qualities.find((item) => item.id === qualityId) || qualities[0];
     localStorage.setItem("sk4-vod-quality", quality.id);
     if (!quality.height) {
+      heldTime = null;
+      hideFreeze();
       playSource(at, resume);
       return;
     }
     switching = true;
+    heldTime = at;
+    showFreeze();
+    video.pause();
     stopTranscode();
     setStatus(`Transcoding ${quality.label} in your browser…`);
+    syncControls();
     const abort = new AbortController();
     transcodeAbort = abort;
     try {
@@ -177,12 +281,16 @@ function useNativePlayer(vod, startAt, onError) {
       }
       transcode = session;
       timelineOffset = session.timelineOffset;
+      heldTime = null;
+      hideFreeze();
       video.playbackRate = Number(speedSelect.value) || 1;
       if (resume) video.play().catch(() => {});
       syncControls();
       emit("seek");
     } catch (err) {
       if (abort.signal.aborted) return;
+      heldTime = null;
+      hideFreeze();
       setStatus("Couldn't transcode that quality, so the archived copy is playing instead.");
       qualitySelect.value = "source";
       playSource(at, resume);
@@ -207,10 +315,45 @@ function useNativePlayer(vod, startAt, onError) {
     onError();
   });
 
-  playButton.addEventListener("click", () => {
+  const togglePlayback = () => {
     if (video.paused) video.play().catch(() => {});
     else video.pause();
+  };
+  playButton.addEventListener("click", togglePlayback);
+  video.addEventListener("click", togglePlayback);
+  let lastVolume = savedVolume() || 1;
+  video.volume = savedVolume();
+  video.muted = localStorage.getItem("sk4-vod-muted") === "1";
+  const syncVolume = () => {
+    const silent = video.muted || video.volume === 0;
+    volumeSlider.value = String(silent ? 0 : video.volume);
+    volumeButton.textContent = silent ? "Unmute" : "Mute";
+    volumeButton.setAttribute("aria-label", silent ? "Unmute" : "Mute");
+  };
+  const storeVolume = () => {
+    localStorage.setItem("sk4-vod-volume", String(video.volume));
+    localStorage.setItem("sk4-vod-muted", video.muted ? "1" : "0");
+  };
+  volumeButton.addEventListener("click", () => {
+    if (video.muted || video.volume === 0) {
+      video.muted = false;
+      video.volume = lastVolume || 1;
+    } else {
+      lastVolume = video.volume || lastVolume;
+      video.muted = true;
+    }
+    storeVolume();
+    syncVolume();
   });
+  volumeSlider.addEventListener("input", () => {
+    const next = Number(volumeSlider.value);
+    video.volume = next;
+    video.muted = next === 0;
+    if (next > 0) lastVolume = next;
+    storeVolume();
+    syncVolume();
+  });
+  syncVolume();
   speedSelect.addEventListener("change", () => {
     const speed = Number(speedSelect.value) || 1;
     video.playbackRate = speed;
@@ -230,22 +373,14 @@ function useNativePlayer(vod, startAt, onError) {
     seekTo(ratio * duration());
   };
   timeline.addEventListener("click", seekFromPointer);
-  timeline.addEventListener("mousemove", (event) => {
-    const rect = timeline.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-    const time = ratio * duration();
-    const chapter = chapterAt(chapters, time);
-    tip.hidden = false;
-    tip.style.left = `${ratio * 100}%`;
-    tip.textContent = chapter ? `${formatDuration(time)} · ${chapter.game}` : formatDuration(time);
-  });
-  timeline.addEventListener("mouseleave", () => { tip.hidden = true; });
+  timeline.addEventListener("mousemove", showHover);
+  timeline.addEventListener("mouseleave", hideHover);
   timeline.addEventListener("keydown", (event) => {
     if (event.key === "ArrowRight") seekTo(currentTime() + 5);
     if (event.key === "ArrowLeft") seekTo(currentTime() - 5);
   });
   shell.addEventListener("keydown", (event) => {
-    if (event.target.closest("select, button, .player-timeline")) return;
+    if (event.target.closest("select, button, input, .player-timeline")) return;
     if (event.key === " " || event.key === "k") {
       event.preventDefault();
       playButton.click();
@@ -254,6 +389,16 @@ function useNativePlayer(vod, startAt, onError) {
   shell.tabIndex = 0;
 
   renderTimeline();
+  video.addEventListener("loadedmetadata", renderTimeline);
+  api(`/api/vods/${encodeURIComponent(vod.id)}/storyboard`).then((data) => {
+    const spec = [...(data.specs || [])].sort((a, b) => b.width - a.width)[0];
+    if (!spec || !data.base) return;
+    storyboard = { ...spec, base: data.base };
+    for (const image of spec.images) {
+      const preload = new Image();
+      preload.src = `${data.base}${image}`;
+    }
+  }).catch(() => {});
   playback = { time: currentTime, seek: (seconds) => seekTo(seconds) };
   const initialQuality = qualitySelect.value;
   if (initialQuality !== "source") switchQuality(initialQuality, startAt, false);

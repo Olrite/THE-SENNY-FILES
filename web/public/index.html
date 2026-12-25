@@ -54,7 +54,38 @@
           <h1>Past Broadcasts</h1>
           <div class="muted" id="vod-count">&nbsp;</div>
         </div>
-        <input class="search" id="search" type="search" placeholder="Search titles or categories…" autocomplete="off" />
+        <div class="toolbar-filters">
+          <button class="filter-toggle" type="button" id="filter-toggle" aria-expanded="false" aria-controls="filter-panel" aria-label="Filter">Filter</button>
+          <form class="filter-panel" id="filter-panel" hidden>
+            <label>Title <input id="filter-title" type="search" autocomplete="off" /></label>
+            <label>Category
+              <span class="category-autocomplete">
+                <input id="filter-category" type="text" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="category-suggestions" aria-expanded="false" />
+                <div class="category-suggestions" id="category-suggestions" hidden role="listbox"></div>
+              </span>
+            </label>
+            <label>Date <input id="filter-date" type="date" /></label>
+            <label>Show
+              <select id="filter-status">
+                <option value="">All broadcasts</option>
+                <option value="archived">Archived</option>
+                <option value="twitch">On Twitch</option>
+              </select>
+            </label>
+            <label>Sort
+              <select id="filter-sort">
+                <option value="new">Newest first</option>
+                <option value="old">Oldest first</option>
+                <option value="archived">Archived first</option>
+                <option value="twitch">On Twitch first</option>
+              </select>
+            </label>
+            <div class="filter-actions">
+              <button class="btn" type="submit">Apply</button>
+              <button class="btn" type="button" id="filter-clear">Clear</button>
+            </div>
+          </form>
+        </div>
       </div>
       <div class="vod-grid" id="grid"></div>
       <div class="pagination" id="pagination" hidden>

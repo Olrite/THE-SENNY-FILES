@@ -15,7 +15,7 @@ function card(label, value) {
 
 function rankTable(table, headers, rows) {
   table.replaceChildren(
-    el("thead", {}, el("tr", {}, headers.map((h) => el("th", {}, h)))),
+    el("thead", {}, el("tr", {}, headers.map((h, i) => el("th", { class: i === headers.length - 1 ? "num" : "" }, h)))),
     el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "muted", colspan: headers.length }, "No data yet."))),
   );
 }
@@ -71,14 +71,27 @@ function renderCharts(stats) {
     },
   });
 
-  charts.categories = new Chart(document.getElementById("categories"), {
-    type: "bar",
-    data: {
-      labels: stats.categories.map((c) => c.game),
-      datasets: [{ label: "Hours", data: stats.categories.map((c) => +(c.seconds / 3600).toFixed(1)), backgroundColor: COLORS }],
-    },
-    options: { indexAxis: "y", maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: axis, y: { ...axis, grid: { display: false } } } },
-  });
+}
+
+function renderCategories(categories) {
+  const box = document.getElementById("categories");
+  const top = (categories || []).slice(0, 10);
+  if (!top.length) {
+    box.replaceChildren(el("div", { class: "muted" }, "No data yet."));
+    return;
+  }
+  const max = Math.max(...top.map((c) => c.seconds), 1);
+  box.replaceChildren(...top.map((category) => {
+    const hours = category.seconds / 3600;
+    const label = hours >= 10 ? hours.toFixed(0) : hours.toFixed(1);
+    return el(
+      "div",
+      { class: "category-row", title: `${category.game} · ${label}h` },
+      el("div", { class: "category-name" }, category.game),
+      el("div", { class: "category-track" }, el("div", { class: "category-fill", style: `width:${(category.seconds / max) * 100}%` })),
+      el("div", { class: "category-hours" }, `${label}h`),
+    );
+  }));
 }
 
 function renderHeatmap(stats) {
@@ -110,43 +123,40 @@ function renderHeatmap(stats) {
 }
 
 function chatterRows(rows, countKey) {
-  return (rows || []).map((c, i) =>
-    el("tr", {}, el("td", { class: "rank-n" }, i + 1), el("td", {}, c.display_name),
-      el("td", { class: "num" }, formatNumber(c[countKey])), el("td", { class: "num" }, formatNumber(c.streams_attended))),
+  return (rows || []).slice(0, 10).map((c, i) =>
+    el("tr", {}, el("td", { class: "rank-n" }, i + 1), el("td", { class: "rank-name" }, c.display_name),
+      el("td", { class: "num" }, formatNumber(c[countKey]))),
   );
 }
 
 function renderTables(stats) {
-  const ranged = stats.range?.from || stats.range?.to;
-  document.getElementById("chatters-title").textContent = ranged ? "Top chatters" : "Top chatters (all time)";
-  document.getElementById("emotes-title").textContent = ranged ? "Top emotes" : "Top emotes (all time)";
   rankTable(
     document.getElementById("chatters"),
-    ["#", "Chatter", "Messages", "Streams"],
+    ["#", "Chatter", "Messages"],
     chatterRows(stats.top_chatters, "message_count"),
   );
   rankTable(
     document.getElementById("emotes"),
     ["#", "Emote", "Uses"],
-    stats.top_emotes.map((e, i) =>
+    stats.top_emotes.slice(0, 10).map((e, i) =>
       el("tr", {}, el("td", { class: "rank-n" }, i + 1),
-        el("td", {}, e.emote_id ? el("img", { class: "emote", src: emoteUrl(e.emote_id), alt: e.emote, title: e.emote }) : null, " ", e.emote),
+        el("td", { class: "rank-name" }, e.emote_id ? el("img", { class: "emote", src: emoteUrl(e.emote_id), alt: e.emote, title: e.emote }) : null, " ", e.emote),
         el("td", { class: "num" }, formatNumber(e.use_count))),
     ),
   );
   rankTable(
     document.getElementById("link-chatters"),
-    ["#", "Chatter", "Links", "Streams"],
+    ["#", "Chatter", "Links"],
     chatterRows(stats.top_link_chatters, "link_count"),
   );
   rankTable(
     document.getElementById("mention-chatters"),
-    ["#", "Chatter", "Mentions", "Streams"],
+    ["#", "Chatter", "Mentions"],
     chatterRows(stats.top_mention_chatters, "mention_count"),
   );
   rankTable(
     document.getElementById("emote-chatters"),
-    ["#", "Chatter", "Emotes", "Streams"],
+    ["#", "Chatter", "Emotes"],
     chatterRows(stats.top_emote_chatters, "emote_count"),
   );
 }
@@ -195,6 +205,7 @@ function highlightRangeButtons() {
 function renderStats(stats) {
   renderCards(stats);
   renderCharts(stats);
+  renderCategories(stats.categories);
   renderHeatmap(stats);
   renderTables(stats);
   if (stats.available?.first) fromInput.min = toInput.min = localDate(stats.available.first);

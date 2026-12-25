@@ -1,4 +1,5 @@
 import { fetchB2Object } from "./b2.js";
+import { handleAdmin, isAdminPath, storeArchiverStatus } from "./admin.js";
 
 const PAGE_SIZE = 24;
 const LIVE_WINDOW_MS = 10 * 60 * 1000;
@@ -32,8 +33,10 @@ export default {
     try {
       if (url.pathname.startsWith("/media/")) return await handleMedia(request, env, ctx, url);
       if (url.pathname.startsWith("/api/ingest/")) return await handleIngest(request, env, url);
+      if (isAdminPath(url.pathname)) return await handleAdmin(request, env, url);
       if (url.pathname.startsWith("/api/")) return await handleApi(request, env, url);
       if (url.pathname === "/vod" || url.pathname === "/vod.html") return await handleVodPage(request, env, url);
+      if (isSharePage(url.pathname)) return await handleSharePage(request, env, url);
       return env.ASSETS.fetch(request);
     } catch (err) {
       console.error(JSON.stringify({ message: "request failed", path: url.pathname, error: String(err?.stack || err) }));
@@ -62,6 +65,42 @@ class ShareTitle {
   }
 }
 
+function isSharePage(pathname) {
+  return pathname === "/" || pathname === "/index.html" || pathname === "/stats" || pathname === "/stats.html";
+}
+
+function sharePageUrl(url) {
+  if (url.pathname === "/index.html") return `${url.origin}/`;
+  if (url.pathname === "/stats.html") return `${url.origin}/stats`;
+  return `${url.origin}${url.pathname}`;
+}
+
+function rewriteShareUrls(response, pageUrl, imageUrl) {
+  return new HTMLRewriter()
+    .on('meta[property="og:url"]', new ShareAttr(pageUrl))
+    .on('meta[property="og:image"]', new ShareAttr(imageUrl))
+    .on('meta[name="twitter:image"]', new ShareAttr(imageUrl))
+    .transform(response);
+}
+
+function htmlResponse(request, rewritten) {
+  const headers = new Headers(rewritten.headers);
+  headers.set("content-type", "text/html; charset=utf-8");
+  headers.set("cache-control", "public, max-age=60");
+  return new Response(request.method === "HEAD" ? null : rewritten.body, { status: rewritten.status, headers });
+}
+
+/** Social crawlers read these tags from the HTML, so point them at the host that was requested. */
+async function handleSharePage(request, env, url) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405 });
+  }
+  const asset = await env.ASSETS.fetch(request);
+  const type = asset.headers.get("content-type") || "";
+  if (!type.includes("text/html")) return asset;
+  return htmlResponse(request, rewriteShareUrls(asset, sharePageUrl(url), `${url.origin}/og.jpg`));
+}
+
 /** Social crawlers do not run the VOD page script, so the share title is written into the HTML here. */
 async function handleVodPage(request, env, url) {
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -87,10 +126,7 @@ async function handleVodPage(request, env, url) {
     .on('meta[name="twitter:description"]', new ShareAttr(SHARE_DESCRIPTION))
     .on('meta[name="twitter:image"]', new ShareAttr(imageUrl))
     .transform(asset);
-  const headers = new Headers(rewritten.headers);
-  headers.set("content-type", "text/html; charset=utf-8");
-  headers.set("cache-control", "public, max-age=60");
-  return new Response(request.method === "HEAD" ? null : rewritten.body, { status: rewritten.status, headers });
+  return htmlResponse(request, rewritten);
 }
 
 function json(data, status = 200, headers = {}) {
@@ -121,31 +157,97 @@ async function handleApi(request, env, url) {
     await backfillVodCategories(env);
     const page = Math.max(1, Number.parseInt(url.searchParams.get("page") || "1", 10) || 1);
     const q = (url.searchParams.get("q") || "").trim();
-    const where = q
-      ? `WHERE v.title LIKE ?1 OR v.game LIKE ?1 OR EXISTS (
+    const title = (url.searchParams.get("title") || "").trim();
+    const category = (url.searchParams.get("category") || "").trim();
+    const status = url.searchParams.get("status") || "";
+    const sort = url.searchParams.get("sort") || "new";
+    const date = url.searchParams.get("date") || "";
+    const tz = Number.parseInt(url.searchParams.get("tz") || "0", 10);
+    if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) return json({ error: "Date must be YYYY-MM-DD" }, 400);
+    if (!Number.isInteger(tz) || tz < -840 || tz > 840) return json({ error: "Invalid timezone" }, 400);
+    if (status && status !== "archived" && status !== "twitch") return json({ error: "Invalid status" }, 400);
+    const orderBy = {
+      new: "v.created_at DESC",
+      old: "v.created_at ASC",
+      archived: "(v.video_key IS NOT NULL) DESC, v.created_at DESC",
+      twitch: "(v.video_key IS NOT NULL) ASC, v.created_at DESC",
+    }[sort];
+    if (!orderBy) return json({ error: "Invalid sort" }, 400);
+    const clauses = [];
+    const binds = [];
+    if (q) {
+      binds.push(`%${q}%`);
+      clauses.push(`(v.title LIKE ?${binds.length} OR v.game LIKE ?${binds.length} OR EXISTS (
            SELECT 1 FROM json_each(CASE WHEN json_valid(v.chapters) THEN v.chapters ELSE '[]' END)
-           WHERE json_extract(value, '$.game') LIKE ?1
-         )`
-      : "";
-    const binds = q ? [`%${q}%`] : [];
+           WHERE json_extract(value, '$.game') LIKE ?${binds.length}
+         ))`);
+    }
+    if (title) {
+      binds.push(`%${title}%`);
+      clauses.push(`v.title LIKE ?${binds.length}`);
+    }
+    if (category) {
+      binds.push(`%${category}%`);
+      clauses.push(`(v.game LIKE ?${binds.length} OR EXISTS (
+           SELECT 1 FROM json_each(CASE WHEN json_valid(v.chapters) THEN v.chapters ELSE '[]' END)
+           WHERE json_extract(value, '$.game') LIKE ?${binds.length}
+         ))`);
+    }
+    if (status === "archived") clauses.push("v.video_key IS NOT NULL");
+    if (status === "twitch") clauses.push("v.video_key IS NULL");
+    if (date) {
+      const [year, month, day] = date.split("-").map(Number);
+      const start = new Date(Date.UTC(year, month - 1, day) + tz * 60000).toISOString();
+      const end = new Date(Date.UTC(year, month - 1, day + 1) + tz * 60000).toISOString();
+      binds.push(start, end);
+      clauses.push(`v.created_at >= ?${binds.length - 1} AND v.created_at < ?${binds.length}`);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const total = await env.DB.prepare(`SELECT COUNT(*) AS n FROM vods v ${where}`).bind(...binds).first("n");
     const { results } = await env.DB.prepare(
-      `SELECT v.id, v.title, v.game, v.created_at, v.duration_seconds, v.thumbnail_key, v.thumbnail_url, v.height,
+      `SELECT v.id, v.title, v.game, v.chapters, v.created_at, v.duration_seconds, v.thumbnail_key, v.thumbnail_url, v.height,
               v.video_key, v.archived_at, v.downscaled_at,
               v.video_key IS NOT NULL AS archived, s.message_count
        FROM vods v LEFT JOIN vod_chat_stats s ON s.vod_id = v.id
        ${where}
-       ORDER BY v.created_at DESC
+       ORDER BY ${orderBy}
        LIMIT ${PAGE_SIZE} OFFSET ${(page - 1) * PAGE_SIZE}`,
     )
       .bind(...binds)
       .all();
     const policy = downscalePolicy(env);
-    return json({ page, page_size: PAGE_SIZE, total, vods: results.map((v) => withDownscale(v, policy)) }, 200, cache);
+    return json({
+      page,
+      page_size: PAGE_SIZE,
+      total,
+      vods: results.map((v) => {
+        const categories = categoriesFromVod(v);
+        delete v.chapters;
+        return withDownscale({ ...v, categories }, policy);
+      }),
+    }, 200, cache);
+  }
+
+  if (url.pathname === "/api/categories") {
+    await backfillVodCategories(env);
+    const { results } = await env.DB.prepare(
+      `SELECT DISTINCT game FROM (
+         SELECT v.game AS game FROM vods v WHERE v.game IS NOT NULL AND v.game != ''
+         UNION
+         SELECT json_extract(value, '$.game') AS game
+         FROM vods v, json_each(CASE WHEN json_valid(v.chapters) THEN v.chapters ELSE '[]' END)
+       )
+       WHERE game IS NOT NULL AND game != ''
+       ORDER BY game COLLATE NOCASE`,
+    ).all();
+    return json({ categories: results.map((row) => row.game) }, 200, cache);
   }
 
   const chatMatch = /^\/api\/vods\/(\d+)\/chat$/.exec(url.pathname);
   if (chatMatch) return await twitchVodChat(chatMatch[1], url);
+
+  const storyboardMatch = /^\/api\/vods\/(\d+)\/storyboard$/.exec(url.pathname);
+  if (storyboardMatch) return await vodStoryboard(storyboardMatch[1], env);
 
   const vodMatch = /^\/api\/vods\/(\d+)$/.exec(url.pathname);
   if (vodMatch) {
@@ -266,34 +368,34 @@ async function buildStats(env, range) {
               COUNT(*) AS streams_attended
        FROM chatter_counts c JOIN vods v ON v.id = c.vod_id
        WHERE c.user_login NOT IN (SELECT value FROM json_each(?1))${chatterDates}
-       GROUP BY c.user_login ORDER BY message_count DESC LIMIT 25`,
+       GROUP BY c.user_login ORDER BY message_count DESC LIMIT 10`,
     ).bind(...chatterBinds),
     bound(env.DB.prepare(
       `SELECT e.emote, MAX(e.emote_id) AS emote_id, SUM(e.use_count) AS use_count
        FROM emote_counts e JOIN vods v ON v.id = e.vod_id
        WHERE 1=1${emoteDates}
-       GROUP BY e.emote ORDER BY use_count DESC LIMIT 25`,
+       GROUP BY e.emote ORDER BY use_count DESC LIMIT 10`,
     ), emoteBinds),
     env.DB.prepare(
       `SELECT c.user_login, MAX(c.display_name) AS display_name, SUM(c.link_count) AS link_count,
               COUNT(*) AS streams_attended
        FROM chatter_counts c JOIN vods v ON v.id = c.vod_id
        WHERE c.link_count > 0 AND c.user_login NOT IN (SELECT value FROM json_each(?1))${linkDates}
-       GROUP BY c.user_login ORDER BY link_count DESC LIMIT 25`,
+       GROUP BY c.user_login ORDER BY link_count DESC LIMIT 10`,
     ).bind(...linkBinds),
     env.DB.prepare(
       `SELECT c.user_login, MAX(c.display_name) AS display_name, SUM(c.mention_count) AS mention_count,
               COUNT(*) AS streams_attended
        FROM chatter_counts c JOIN vods v ON v.id = c.vod_id
        WHERE c.mention_count > 0 AND c.user_login NOT IN (SELECT value FROM json_each(?1))${mentionDates}
-       GROUP BY c.user_login ORDER BY mention_count DESC LIMIT 25`,
+       GROUP BY c.user_login ORDER BY mention_count DESC LIMIT 10`,
     ).bind(...mentionBinds),
     env.DB.prepare(
       `SELECT c.user_login, MAX(c.display_name) AS display_name, SUM(c.emote_count) AS emote_count,
               COUNT(*) AS streams_attended
        FROM chatter_counts c JOIN vods v ON v.id = c.vod_id
        WHERE c.emote_count > 0 AND c.user_login NOT IN (SELECT value FROM json_each(?1))${emoterDates}
-       GROUP BY c.user_login ORDER BY emote_count DESC LIMIT 25`,
+       GROUP BY c.user_login ORDER BY emote_count DESC LIMIT 10`,
     ).bind(...emoterBinds),
     bound(env.DB.prepare(
       `SELECT v.id, v.title, v.game, v.chapters, v.created_at, v.duration_seconds,
@@ -328,7 +430,7 @@ async function buildStats(env, range) {
   const categories = [...categorySeconds.entries()]
     .map(([game, seconds]) => ({ game, seconds }))
     .sort((a, b) => b.seconds - a.seconds)
-    .slice(0, 15);
+    .slice(0, 10);
 
   return {
     totals: { ...totals.results[0], ...chatTotals.results[0] },
@@ -404,6 +506,12 @@ async function handleIngest(request, env, url) {
   const token = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
   if (!env.INGEST_TOKEN || !token || !(await timingSafeEqual(token, env.INGEST_TOKEN))) {
     return json({ error: "Unauthorized" }, 401);
+  }
+
+  if (url.pathname === "/api/ingest/status" && request.method === "POST") {
+    const body = await request.json();
+    await storeArchiverStatus(env, body);
+    return json({ ok: true });
   }
 
   if (url.pathname === "/api/ingest/vod-ids" && request.method === "GET") {
@@ -487,6 +595,24 @@ async function handleIngest(request, env, url) {
   }
 
   return json({ error: "Not found" }, 404);
+}
+
+function categoriesFromVod(vod) {
+  let chapters = [];
+  try {
+    chapters = JSON.parse(vod.chapters || "[]");
+  } catch {
+    chapters = [];
+  }
+  const secondsByGame = new Map();
+  for (const chapter of chapters) {
+    if (!chapter?.game) continue;
+    secondsByGame.set(chapter.game, (secondsByGame.get(chapter.game) || 0) + (chapter.length_seconds || 0));
+  }
+  if (!secondsByGame.size && vod.game) secondsByGame.set(vod.game, vod.duration_seconds || 0);
+  return [...secondsByGame.entries()]
+    .map(([game, seconds]) => ({ game, seconds }))
+    .sort((a, b) => b.seconds - a.seconds || a.game.localeCompare(b.game));
 }
 
 function chaptersFromTwitchVideo(video) {
@@ -689,6 +815,48 @@ async function replaceChatStats(env, vodId, chat, chatKey) {
     await env.DB.batch(statements.slice(i, i + D1_BATCH_SIZE));
   }
   return true;
+}
+
+function twitchStoryboard(thumbnailUrl, vodId) {
+  const match = /\/cf_vods\/([a-z0-9]+)\/([^/?#]+)/i.exec(thumbnailUrl || "");
+  if (!match || !/^\d+$/.test(String(vodId))) return null;
+  const host = match[1];
+  const path = match[2];
+  if (!/^[a-z0-9]+$/i.test(host) || !/^[\w-]+$/.test(path)) return null;
+  const base = `https://${host}.cloudfront.net/${path}/storyboards/`;
+  return { base, info: `${base}${vodId}-info.json` };
+}
+
+async function vodStoryboard(id, env) {
+  const vod = await env.DB.prepare(`SELECT id, thumbnail_url FROM vods WHERE id = ?`).bind(id).first();
+  if (!vod) return json({ error: "VOD not found" }, 404);
+  const source = twitchStoryboard(vod.thumbnail_url, vod.id);
+  if (!source) return json({ error: "Storyboard unavailable" }, 404);
+  const upstream = await fetch(source.info, { headers: { accept: "application/json" } });
+  if (!upstream.ok) return json({ error: "Storyboard unavailable" }, 404);
+  let specs;
+  try {
+    specs = await upstream.json();
+  } catch {
+    return json({ error: "Storyboard unavailable" }, 502);
+  }
+  if (!Array.isArray(specs)) return json({ error: "Storyboard unavailable" }, 502);
+  const clean = specs
+    .map((spec) => ({
+      width: Number(spec.width) || 0,
+      height: Number(spec.height) || 0,
+      rows: Number(spec.rows) || 0,
+      cols: Number(spec.cols) || 0,
+      count: Number(spec.count) || 0,
+      interval: Number(spec.interval) || 0,
+      quality: String(spec.quality || ""),
+      images: Array.isArray(spec.images)
+        ? spec.images.filter((name) => typeof name === "string" && /^[\w.-]+\.jpg$/i.test(name))
+        : [],
+    }))
+    .filter((spec) => spec.width && spec.height && spec.rows && spec.cols && spec.count && spec.images.length);
+  if (!clean.length) return json({ error: "Storyboard unavailable" }, 404);
+  return json({ base: source.base, specs: clean }, 200, { "cache-control": "public, max-age=86400" });
 }
 
 // ---------------------------------------------------------------------------
