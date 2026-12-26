@@ -5,7 +5,9 @@ const MP4BOX_SRC = "https://cdn.jsdelivr.net/npm/mp4box@0.5.4/dist/mp4box.all.mi
 const MUXER_SRC = "https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.1/build/mp4-muxer.js";
 const FETCH_CHUNK = 8 * 1024 * 1024;
 const BUFFER_AHEAD = 18;
-const QUALITY_BITRATE = { 720: 2_500_000, 480: 1_200_000, 360: 700_000 };
+// Bits per second for each output frame. These VODs are usually 60 fps, so a flat
+// 720p budget sized for 30 fps leaves the higher qualities blocky after a switch up.
+const QUALITY_BITS_PER_FRAME = { 720: 100_000, 480: 52_000, 360: 30_000 };
 
 let librariesPromise = null;
 
@@ -45,6 +47,11 @@ function even(value) {
   return Math.max(2, Math.round(value / 2) * 2);
 }
 
+function qualityBitrate(height, framerate) {
+  const perFrame = QUALITY_BITS_PER_FRAME[height] || Math.round(52_000 * (height / 480));
+  return Math.round(perFrame * Math.max(30, framerate || 30));
+}
+
 function codecDescription(mp4, trackId) {
   const trak = mp4.getTrackById(trackId);
   for (const entry of trak?.mdia?.minf?.stbl?.stsd?.entries || []) {
@@ -71,7 +78,7 @@ async function pickEncoderConfig(width, height, bitrate, framerate) {
         framerate,
         hardwareAcceleration,
         avc: { format: "avc" },
-        latencyMode: "realtime",
+        latencyMode: "quality",
       };
       try {
         const support = await VideoEncoder.isConfigSupported(config);
@@ -193,7 +200,7 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
   const framerate = videoTrack.timescale && videoTrack.nb_samples && videoTrack.duration
     ? Math.max(1, Math.round(videoTrack.nb_samples / (videoTrack.duration / videoTrack.timescale)))
     : 30;
-  const bitrate = QUALITY_BITRATE[targetHeight] || Math.round(1_200_000 * (height / 480));
+  const bitrate = qualityBitrate(targetHeight, framerate);
 
   const description = codecDescription(mp4, videoTrack.id);
   const decoderConfig = {
@@ -269,6 +276,8 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d", { alpha: false });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
 
   let encoderError = null;
   const encoder = new VideoEncoder({
@@ -315,10 +324,15 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
   // start() emits the opening samples immediately; seek() then restarts extraction.
   // Ignore the pre-seek batch so timestamps stay in order.
   let acceptSamples = false;
+  let seekTime = Math.max(0, startAt);
+  let audioReads = 0;
   const sampleTime = (sample) => sample.cts / sample.timescale;
   const rememberSamples = (pending, nextNumber, samples) => {
     for (const sample of samples) {
       if (nextNumber != null && sample.number < nextNumber) continue;
+      // start() can still deliver an early fragment after the seek. Those samples
+      // are far behind the keyframe and must not become the playback start.
+      if (sampleTime(sample) + 1 < seekTime) continue;
       if (!pending.has(sample.number)) pending.set(sample.number, sample);
     }
   };
@@ -365,7 +379,9 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
   if (typeof seek === "number") fetchOffset = seek;
   else if (seek && typeof seek.offset === "number") fetchOffset = seek.offset;
   // Video seek lands on the previous keyframe, but audio seek lands on the requested time.
-  // Seek again to the keyframe so the audio track starts with the video.
+  // Seek again just after the keyframe so audio starts with the video. Seeking to the
+  // exact keyframe time can snap backward to the previous keyframe, and then the
+  // opening audio for the chosen video start never arrives.
   if (typeof seek?.time === "number" && startAt - seek.time > 0.05) {
     acceptSamples = false;
     videoPending.clear();
@@ -375,11 +391,12 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
     nextVideoNumber = null;
     nextAudioNumber = null;
     acceptSamples = true;
-    seek = mp4.seek(seek.time, true);
+    const keyframeTime = seek.time;
+    seek = mp4.seek(keyframeTime + 0.05, true);
     if (typeof seek === "number") fetchOffset = seek;
     else if (seek && typeof seek.offset === "number") fetchOffset = seek.offset;
   }
-  const seekTime = typeof seek?.time === "number" ? seek.time : Math.max(0, startAt);
+  seekTime = typeof seek?.time === "number" ? seek.time : Math.max(0, startAt);
   fileEnded = false;
   let samplesReady = false;
   let videoStartTime = null;
@@ -391,7 +408,7 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
         const time = sampleTime(sample);
         // A stale fragment from the previous extraction point can arrive with the seek fragment.
         // Start at the latest keyframe that is still at or before the seek time.
-        if (time <= seekTime + 0.15 && (!chosen || time > sampleTime(chosen))) chosen = sample;
+        if (time + 1 >= seekTime && time <= seekTime + 0.15 && (!chosen || time > sampleTime(chosen))) chosen = sample;
       }
       if (chosen) {
         nextVideoNumber = chosen.number;
@@ -409,7 +426,9 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
       }
       // Later audio can arrive before the audio that belongs with the seek keyframe.
       // Do not lock the audio start until that opening sample is present.
-      if (chosen && (openingAudio || fileEnded)) nextAudioNumber = chosen.number;
+      // If the aligned audio never shows up, start from the earliest audio we do
+      // have once a couple of reads have passed, instead of waiting until the file ends.
+      if (chosen && (openingAudio || fileEnded || audioReads > 2)) nextAudioNumber = chosen.number;
     }
     nextVideoNumber = releaseContiguous(videoPending, videoSamples, nextVideoNumber);
     nextAudioNumber = releaseContiguous(audioPending, audioSamples, nextAudioNumber);
@@ -442,6 +461,7 @@ export async function startTranscode({ url, video, targetHeight, startAt, durati
           const videoReady = videoSamples.length > 0;
           const audioReady = !audioTrack || audioSamples.length > 0;
           if ((!videoReady || !audioReady) && !fileEnded) {
+            audioReads += 1;
             await readMore();
             continue;
           }
