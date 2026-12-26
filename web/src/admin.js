@@ -1,3 +1,5 @@
+import { fetchB2Object, regionFromEndpoint, summarizeB2Bucket } from "./b2.js";
+
 const COOKIE = "sk4_admin";
 const SESSION_MS = 12 * 60 * 60 * 1000;
 const LOGIN_LIMIT = 8;
@@ -5,11 +7,14 @@ const LOGIN_LOCK_MS = 15 * 60 * 1000;
 const HEARTBEAT_STALE_MS = 3 * 60 * 1000;
 const TABLE_COUNT_TTL_MS = 60 * 60 * 1000;
 const DASHBOARD_TTL_MS = 30 * 1000;
+const B2_TTL_MS = 5 * 60 * 1000;
 const encoder = new TextEncoder();
 let cachedTableCounts = null;
 let cachedTableCountsAt = 0;
 let cachedDashboard = null;
 let cachedDashboardAt = 0;
+let cachedB2 = null;
+let cachedB2At = 0;
 
 async function countTables(env) {
   return env.DB.prepare(
@@ -46,6 +51,37 @@ async function readTableCounts(env) {
     // Keep serving the dashboard if the totals row cannot be saved yet.
   }
   return cachedTableCounts;
+}
+
+async function readB2Summary(env) {
+  if (cachedB2 && Date.now() - cachedB2At < B2_TTL_MS) return cachedB2;
+  try {
+    cachedB2 = await summarizeB2Bucket(env);
+  } catch {
+    cachedB2 = {
+      bucket: env.B2_BUCKET || "",
+      endpoint: env.B2_ENDPOINT || "",
+      region: regionFromEndpoint(env.B2_ENDPOINT || ""),
+      ok: false,
+      error: "B2 could not be reached.",
+      checked_at: new Date().toISOString(),
+    };
+  }
+  if (!cachedB2.ok) {
+    try {
+      const sample = await env.DB.prepare(`SELECT video_key FROM vods WHERE video_key IS NOT NULL LIMIT 1`).first();
+      if (sample?.video_key) {
+        const head = await fetchB2Object(env, sample.video_key, { method: "HEAD" });
+        cachedB2.reachable = head.ok;
+      }
+    } catch {
+      cachedB2.reachable = false;
+    }
+  } else {
+    cachedB2.reachable = true;
+  }
+  cachedB2At = Date.now();
+  return cachedB2;
 }
 
 async function cachedDashboardResponse(env) {
@@ -343,6 +379,7 @@ async function dashboard(env) {
   const policyHeight = Number(env.DOWNSCALE_HEIGHT || 720);
   const cutoff = new Date(Date.now() - policyDays * 86400000).toISOString();
   const tableCounts = await readTableCounts(env);
+  const b2 = await readB2Summary(env);
   const [
     totals,
     recent,
@@ -430,6 +467,7 @@ async function dashboard(env) {
       host: status?.host || null,
       archiver: status?.archiver || null,
     },
+    b2,
     d1: {
       name: "sennyk4-vods",
       size_bytes: d1Size,

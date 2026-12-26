@@ -82,6 +82,22 @@ function render(data) {
     ["Live sample", data.live_sample ? `${formatWhen(data.live_sample.sampled_at)} · ${formatNumber(data.live_sample.viewer_count)} viewers` : "—"],
   ]));
 
+  const b2 = data.b2 || {};
+  document.getElementById("admin-b2").replaceChildren(kv([
+    ["Bucket", b2.bucket],
+    ["Endpoint", b2.endpoint],
+    ["Region", b2.region],
+    ["Status", b2.ok ? (b2.truncated ? "Reachable, listing incomplete" : "Reachable") : (b2.reachable ? "Reachable, listing unavailable" : (b2.error || "Unavailable"))],
+    ["Objects", b2.ok ? formatNumber(b2.objects) : "—"],
+    ["Stored size", b2.ok ? formatBytes(b2.bytes) : "—"],
+    ["Videos", b2.ok ? formatNumber(b2.videos) : "—"],
+    ["Chat replays", b2.ok ? formatNumber(b2.chats) : "—"],
+    ["Raw chat archives", b2.ok ? formatNumber(b2.raw_chats) : "—"],
+    ["Thumbnails", b2.ok ? formatNumber(b2.thumbnails) : "—"],
+    ["Other objects", b2.ok ? formatNumber(b2.other) : "—"],
+    ["Checked", formatWhen(b2.checked_at)],
+  ]));
+
   const tables = data.d1?.tables || {};
   document.getElementById("admin-d1").replaceChildren(kv([
     ["Name", data.d1?.name],
