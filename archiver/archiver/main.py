@@ -1,7 +1,7 @@
-"""Watches a Twitch channel, archives every past broadcast to B2, and records live viewer samples.
+"""Watches a Twitch channel, records each live stream, and archives the finished broadcast to B2.
 
-Similar in spirit to Ganymede's "watched channel" mode: poll Twitch, queue new VODs,
-download video + chat, then hand metadata to the website.
+The live recording keeps the audio that Twitch mutes on the saved VOD. Chat is downloaded
+after the stream ends, then the metadata is handed to the website.
 """
 
 import gzip
@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 
 from .chat import extract_chapters, fetch_third_party_emotes, process_chat
 from .config import Config
-from .download import download_chat, download_video, downscale_video, make_thumbnail, probe, run
+from .download import download_chat, download_video, downscale_video, make_thumbnail, probe, run, splice_vod_prefix
+from .live import LiveCapture
 from .site import SiteClient
 from .state import State
 from .status import StatusLogHandler, StatusReporter
@@ -22,6 +23,20 @@ from .storage import B2Storage
 from .twitch import TwitchClient, parse_twitch_duration
 
 log = logging.getLogger("archiver")
+
+
+def live_recording_usable(path, expected_seconds: int) -> bool:
+    """Keep a live recording when it covers the broadcast, allowing a short delay before recording started."""
+    try:
+        actual = probe(path)["duration"]
+    except Exception:
+        return False
+    if actual <= 0:
+        return False
+    if not expected_seconds:
+        return actual >= 60
+    missing = expected_seconds - actual
+    return missing <= 180 or actual + 15 >= expected_seconds * 0.9
 
 
 def covers_expected_duration(path, expected_seconds: int) -> bool:
@@ -57,19 +72,26 @@ class Archiver:
         self.live_lock = threading.Lock()
         self.started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.status = StatusReporter(self.site, self.state, self.config.data_dir, self.config.channel)
+        self.capture = LiveCapture(self.config, self.status)
         logging.getLogger().addHandler(StatusLogHandler(self.status))
         log.info("Watching %s (user id %s)", self.user["display_name"], self.user["id"])
 
     # -- live sampling -------------------------------------------------------
 
     def sample_forever(self):
+        last_sample = 0.0
+        recovered = False
         while True:
             try:
                 stream = self.twitch.get_live_stream(self.user["id"])
                 with self.live_lock:
                     self.live_stream = stream
                 self.status.set_live(stream)
-                if stream:
+                if not recovered:
+                    self.capture.recover(stream)
+                    recovered = True
+                self.capture.sync(stream)
+                if stream and time.time() - last_sample >= self.config.poll_seconds:
                     self.site.post_sample({
                         "stream_id": stream["id"],
                         "sampled_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -79,10 +101,11 @@ class Archiver:
                         "started_at": stream["started_at"],
                     })
                     log.info("Live: %s viewers, %s", stream["viewer_count"], stream.get("game_name"))
+                    last_sample = time.time()
             except Exception:
                 log.exception("Live sample failed")
                 self.status.note_error("Live sample failed")
-            time.sleep(self.config.poll_seconds)
+            time.sleep(self.config.live_poll_seconds)
 
     # -- VOD archiving -------------------------------------------------------
 
@@ -115,6 +138,9 @@ class Archiver:
                 continue
             if live_id and video.get("stream_id") == live_id:
                 log.info("Skipping VOD %s until the stream ends", video["id"])
+                continue
+            if self.capture.pending(video.get("stream_id")):
+                log.info("Waiting for the live recording of VOD %s", video["id"])
                 continue
             if self.state.attempts(video["id"]) >= self.config.max_attempts:
                 continue
@@ -164,14 +190,43 @@ class Archiver:
             self.status.note_error(f"Chat download failed for {vod_id}")
 
         video_path = workdir / "video.mp4"
+        live_path = self.capture.ready_video(video.get("stream_id"))
+        used_live = False
+        spliced = False
         reused = False
+        if live_path:
+            live_duration = probe(live_path)["duration"]
+            missing = duration - live_duration if duration else 0
+            if live_recording_usable(live_path, duration) and missing <= 5:
+                log.info("Using the live recording for VOD %s so the original audio is kept", vod_id)
+                self.status.set_task("record", "Using live recording", vod_id, title, live_path.parent)
+                if video_path.exists():
+                    video_path.unlink()
+                shutil.copy2(live_path, video_path)
+                used_live = True
+                reused = True
+            elif live_duration >= 60 and missing > 5:
+                log.info("Live recording for VOD %s started late; keeping its audio after the Twitch VOD start", vod_id)
+                self.status.set_task("download", "Downloading video", vod_id, title, workdir)
+                vod_copy = workdir / "twitch-vod.mp4"
+                download_video(vod_id, workdir, self.config.max_height).replace(vod_copy)
+                self.status.set_task("record", "Joining live recording", vod_id, title, workdir)
+                splice_vod_prefix(vod_copy, live_path, video_path)
+                vod_copy.unlink(missing_ok=True)
+                used_live = True
+                spliced = True
+                reused = True
+            else:
+                log.warning("Live recording for VOD %s is too short; downloading the Twitch VOD instead", vod_id)
+                self.status.note_error(f"Live recording for {vod_id} was too short; archived the Twitch VOD")
         if video_path.exists() and video_path.stat().st_size > 0:
-            if covers_expected_duration(video_path, duration):
+            if used_live or covers_expected_duration(video_path, duration):
                 reused = True
                 log.info("Reusing video already downloaded for %s", vod_id)
             else:
                 log.warning("Discarding incomplete video for %s", vod_id)
                 video_path.unlink(missing_ok=True)
+                reused = False
         if not reused:
             raw = next((path for path in workdir.glob("raw.*") if path.is_file() and path.suffix == ".mp4" and path.stat().st_size > 0), None)
             if raw and not covers_expected_duration(raw, duration):
@@ -189,7 +244,19 @@ class Archiver:
                 video_path = download_video(vod_id, workdir, self.config.max_height)
                 self.status.add_transfer("download", vod_id, "Video", video_path.stat().st_size)
         info = probe(video_path)
-        if not covers_expected_duration(video_path, duration):
+        if spliced:
+            if not covers_expected_duration(video_path, duration):
+                video_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Joined recording for {vod_id} is {info['duration']:.0f}s, but Twitch lists {duration}s"
+                )
+        elif used_live:
+            if not live_recording_usable(video_path, duration):
+                video_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Live recording for {vod_id} is {info['duration']:.0f}s, but Twitch lists {duration}s"
+                )
+        elif not covers_expected_duration(video_path, duration):
             video_path.unlink(missing_ok=True)
             raise RuntimeError(
                 f"Downloaded video for {vod_id} is {info['duration']:.0f}s, but Twitch lists {duration}s"
@@ -226,6 +293,8 @@ class Archiver:
         log.info("Archived VOD %s (%.2f GB)", vod_id, size / 1024**3)
         self.status.add_transfer("archive", vod_id, title, size)
         self.status.clear_errors_for(vod_id)
+        if video.get("stream_id"):
+            self.capture.discard(video["stream_id"])
         if self.config.delete_local_after_upload:
             shutil.rmtree(workdir, ignore_errors=True)
 
@@ -351,7 +420,15 @@ class Archiver:
                         self.status.note_error(f"Failed to archive VOD {video['id']}")
                 self.backfill_chat_stats()
                 self.downscale_due()
-                self.status.set_task("idle", "Waiting for the next Twitch check")
+                if self.capture.stream:
+                    self.status.set_task(
+                        "record",
+                        "Recording live stream",
+                        title=self.capture.stream.get("title") or "",
+                        workdir=self.capture.workdir,
+                    )
+                else:
+                    self.status.set_task("idle", "Waiting for the next Twitch check")
                 self.status.set_queue([])
             except Exception:
                 log.exception("VOD check failed")

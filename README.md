@@ -14,4 +14,4 @@ The site is available at [sk4.lol](https://sk4.lol) and [senny.olrite.dev](https
 
 ## How archives are kept
 
-New broadcasts are added after the stream ends. The archived video starts at up to 1080p. Ninety days after the stream date, the stored copy is reduced to 720p. Currently, VODs will not be deleted but this may change due to storage costs.
+New broadcasts are recorded while the stream is live, so the saved copy keeps the audio from the broadcast. The archived video starts at up to 1080p. Ninety days after the stream date, the stored copy is reduced to 720p. Currently, VODs will not be deleted but this may change due to storage costs.

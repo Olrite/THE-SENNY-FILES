@@ -11,6 +11,79 @@ def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=True, **kwargs)
 
 
+def live_quality(max_height: int) -> str:
+    """Prefer the highest Twitch rendition at or below max_height, then fall back to whatever is available."""
+    names = []
+    for height in (1080, 720, 480, 360, 160):
+        if height <= max_height:
+            names.extend((f"{height}p60", f"{height}p"))
+    names.append("worst")
+    return ",".join(names)
+
+
+def live_record_command(channel: str, workdir: Path, part: int, max_height: int) -> list:
+    """Record the live edge. Streamlink drops Twitch ad segments, which otherwise break the recording."""
+    return [
+        "streamlink",
+        "--force",
+        "--progress", "no",
+        "--retry-open", "5",
+        "--stream-segment-threads", "4",
+        "--stream-segment-attempts", "10",
+        "-o", str(workdir / f"part-{part:03d}.ts"),
+        f"https://www.twitch.tv/{channel}",
+        live_quality(max_height),
+    ]
+
+
+def splice_vod_prefix(vod: Path, live: Path, dest: Path) -> None:
+    """Fill a late recording start with the Twitch VOD, then keep the live copy and its audio."""
+    gap = probe(vod)["duration"] - probe(live)["duration"]
+    if gap <= 5:
+        remux_faststart(live, dest)
+        return
+    prefix = dest.with_name("prefix.ts")
+    live_ts = dest.with_name("live-part.ts")
+    run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(vod), "-t", f"{gap:.3f}",
+        "-c", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "mpegts", str(prefix),
+    ])
+    run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(live),
+        "-c", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "mpegts", str(live_ts),
+    ])
+    run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", f"concat:{prefix.resolve().as_posix()}|{live_ts.resolve().as_posix()}",
+        "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(dest),
+    ])
+    prefix.unlink(missing_ok=True)
+    live_ts.unlink(missing_ok=True)
+
+
+def remux_faststart(source: Path, dest: Path) -> None:
+    # Live Twitch captures keep the stream clock, so timestamps start where recording began.
+    run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(source), "-c", "copy",
+        "-reset_timestamps", "1", "-avoid_negative_ts", "make_zero",
+        "-movflags", "+faststart", str(dest),
+    ])
+
+
+def concat_faststart(parts: list, dest: Path) -> None:
+    listing = dest.with_name("concat.txt")
+    listing.write_text("".join(f"file '{path.resolve().as_posix()}'\n" for path in parts), encoding="utf-8")
+    run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "concat", "-safe", "0", "-i", str(listing),
+        "-c", "copy", "-reset_timestamps", "1", "-avoid_negative_ts", "make_zero",
+        "-movflags", "+faststart", str(dest),
+    ])
+
+
 def download_video(vod_id: str, workdir: Path, max_height: int) -> Path:
     """Download the full VOD with yt-dlp at up to `max_height`, then remux to a web-friendly MP4."""
     run([
@@ -35,16 +108,22 @@ def download_video(vod_id: str, workdir: Path, max_height: int) -> Path:
 
 def probe(path: Path) -> dict:
     out = run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", str(path)],
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=start_time,duration", "-of", "json", str(path)],
         capture_output=True,
         text=True,
     ).stdout
     data = json.loads(out)
     stream = (data.get("streams") or [{}])[0]
+    fmt = data.get("format") or {}
+    start = float(fmt.get("start_time") or 0)
+    duration = float(fmt.get("duration") or 0)
+    # A live MPEG-TS capture can report the stream-clock end time as its duration.
+    if start > 1 and duration > start:
+        duration -= start
     return {
         "width": stream.get("width"),
         "height": stream.get("height"),
-        "duration": float((data.get("format") or {}).get("duration") or 0),
+        "duration": duration,
     }
 
 
