@@ -9,7 +9,7 @@ The site is available at [sk4.lol](https://sk4.lol) and [senny.olrite.dev](https
 ## Pages
 
 - **VODs** (`/`): a grid of past broadcasts. Each tile shows the title, stream date, duration, and whether the broadcast is archived or still on Twitch.
-- **Watch** (`/vod?id=...`): the player, category timeline, chat replay, and per-stream chat stats.
+- **Watch** (`/vod?id=...`): the player, category timeline, chat replay, per-stream chat stats, and a download of the archived video.
 - **Stats** (`/stats`): site-wide chat and stream statistics.
 
 ## How archives are kept

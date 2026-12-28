@@ -943,6 +943,10 @@ async function handleMedia(request, env, ctx, url) {
   }
   headers.set("accept-ranges", "bytes");
   headers.set("cache-control", "public, max-age=86400");
+  if (url.searchParams.get("download") === "1" && key.endsWith(".mp4")) {
+    const vodId = key.split("/")[1];
+    headers.set("content-disposition", `attachment; filename="sennyk4-${vodId}.mp4"`);
+  }
 
   const response = new Response(upstream.body, { status: upstream.status, headers });
   if (cacheable && upstream.status === 200) ctx.waitUntil(cache.put(cacheKey, response.clone()));

@@ -537,6 +537,19 @@ async function loadVod() {
     ),
   );
 
+  const downloadRow = document.getElementById("download");
+  if (vod.video_key) {
+    downloadRow.hidden = false;
+    downloadRow.replaceChildren(el("a", {
+      class: "vod-download",
+      href: `${mediaUrl(vod.video_key)}?download=1`,
+      download: `sennyk4-${vod.id}.mp4`,
+    }, "Download"));
+  } else {
+    downloadRow.hidden = true;
+    downloadRow.replaceChildren();
+  }
+
   if (!vod.video_key) {
     loadTwitchChat(vod.id, startAt);
     return;

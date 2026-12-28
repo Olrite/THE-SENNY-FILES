@@ -250,7 +250,7 @@ h2 { font-size: 22px; margin: 0 0 14px; }
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.vod-meta { color: var(--muted); font-size: 14px; display: flex; gap: 8px; flex-wrap: nowrap; align-items: center; min-width: 0; }
+.vod-meta { color: var(--muted); font-size: 14px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; min-width: 0; }
 .vod-categories { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vod-more {
   position: relative;
@@ -482,6 +482,24 @@ h2 { font-size: 22px; margin: 0 0 14px; }
 .panel { background: var(--panel); border-top: 1px solid var(--line); padding: 18px 0 0; min-width: 0; }
 .vod-info { margin-top: 18px; }
 .vod-meta a { text-decoration: underline; text-underline-offset: 3px; }
+.vod-download-row { margin-top: 14px; }
+.vod-download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 48px;
+  padding: 0 22px;
+  border: 1px solid var(--text);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-decoration: none;
+}
+.vod-download:hover { background: var(--text); color: var(--bg); }
 .chapters { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 .chapter {
   background: transparent;
