@@ -154,6 +154,7 @@ class LiveCapture:
                 raise RuntimeError("live recording produced no media")
             if dest.exists():
                 dest.unlink()
+            expected = sum(probe(part)["duration"] for part in parts)
             if len(parts) == 1:
                 remux_faststart(parts[0], dest)
             else:
@@ -166,6 +167,10 @@ class LiveCapture:
             info = probe(dest)
             if info["duration"] <= 0 or not info["height"]:
                 raise RuntimeError("live recording is not a playable video")
+            if expected and info["duration"] + 15 < expected * 0.98:
+                raise RuntimeError(
+                    f"joined live recording is {info['duration']:.0f}s, but the pieces add up to {expected:.0f}s"
+                )
             (workdir / "failed").unlink(missing_ok=True)
             (workdir / "ready").write_text(workdir.name, encoding="utf-8")
             (workdir / "recording").unlink(missing_ok=True)

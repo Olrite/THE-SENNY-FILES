@@ -74,14 +74,28 @@ def remux_faststart(source: Path, dest: Path) -> None:
 
 
 def concat_faststart(parts: list, dest: Path) -> None:
-    listing = dest.with_name("concat.txt")
-    listing.write_text("".join(f"file '{path.resolve().as_posix()}'\n" for path in parts), encoding="utf-8")
-    run([
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "concat", "-safe", "0", "-i", str(listing),
-        "-c", "copy", "-reset_timestamps", "1", "-avoid_negative_ts", "make_zero",
-        "-movflags", "+faststart", str(dest),
-    ])
+    """Join recording pieces through MPEG-TS. The MP4 concat demuxer can stop after the first piece."""
+    ts_parts = []
+    try:
+        for index, part in enumerate(parts, start=1):
+            ts = dest.with_name(f"concat-{index:03d}.ts")
+            run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(part), "-c", "copy",
+                "-bsf:v", "h264_mp4toannexb", "-f", "mpegts", str(ts),
+            ])
+            ts_parts.append(ts)
+        joined = "|".join(path.resolve().as_posix() for path in ts_parts)
+        run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", f"concat:{joined}",
+            "-c", "copy", "-bsf:a", "aac_adtstoasc",
+            "-reset_timestamps", "1", "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart", str(dest),
+        ])
+    finally:
+        for path in ts_parts:
+            path.unlink(missing_ok=True)
 
 
 def download_video(vod_id: str, workdir: Path, max_height: int) -> Path:

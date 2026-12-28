@@ -205,7 +205,7 @@ class Archiver:
                 shutil.copy2(live_path, video_path)
                 used_live = True
                 reused = True
-            elif live_duration >= 60 and missing > 5:
+            elif live_recording_usable(live_path, duration) and missing > 5:
                 log.info("Live recording for VOD %s started late; keeping its audio after the Twitch VOD start", vod_id)
                 self.status.set_task("download", "Downloading video", vod_id, title, workdir)
                 vod_copy = workdir / "twitch-vod.mp4"
