@@ -19,6 +19,13 @@ function formatBytes(bytes) {
   return `${value.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${unit}`;
 }
 
+function formatGigabytes(bytes) {
+  if (bytes == null || bytes === "") return "—";
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  return `${(n / 1024 ** 3).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB`;
+}
+
 function formatWhen(iso) {
   if (!iso) return "—";
   const date = new Date(iso);
@@ -66,7 +73,7 @@ function render(data) {
     card(data.vps?.online ? "Online" : "Offline", "Archiver"),
     card(formatNumber(archive.archived), "Archived VODs"),
     card(formatNumber(archive.on_twitch), "Still on Twitch"),
-    card(formatBytes(archive.bytes), "Archive storage"),
+    card(formatGigabytes(archive.bytes), "Archive storage"),
   );
 
   document.getElementById("admin-vps").replaceChildren(kv([
