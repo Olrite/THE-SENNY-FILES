@@ -94,7 +94,8 @@ function useNativePlayer(vod, startAt, onError) {
   const parent = playerWrap.parentElement;
   const next = playerWrap.nextSibling;
   playerWrap.replaceChildren(video, freeze, status);
-  shell.append(playerWrap, timeline, marks, controls);
+  const chrome = el("div", { class: "player-chrome" }, timeline, marks, controls);
+  shell.append(playerWrap, chrome);
   parent.insertBefore(shell, next);
 
   const chapters = vod.chapters || [];
@@ -371,7 +372,59 @@ function useNativePlayer(vod, startAt, onError) {
     if (document.fullscreenElement) document.exitFullscreen();
     else shell.requestFullscreen?.();
   });
-  document.addEventListener("fullscreenchange", syncFullscreenButton);
+
+  const CONTROLS_HIDE_MS = 2500;
+  let hideControlsTimer = 0;
+  let pointerHeld = false;
+  const maximized = () => document.fullscreenElement === shell;
+  const controlsBusy = () => {
+    if (pointerHeld || timeline === document.activeElement) return true;
+    const active = document.activeElement;
+    return Boolean(active && controls.contains(active) && active.matches("select, input"));
+  };
+  const showControls = () => shell.classList.remove("controls-hidden");
+  const scheduleHideControls = () => {
+    clearTimeout(hideControlsTimer);
+    if (!maximized() || video.paused || controlsBusy()) {
+      showControls();
+      return;
+    }
+    hideControlsTimer = setTimeout(() => {
+      if (!maximized() || video.paused || controlsBusy()) return;
+      shell.classList.add("controls-hidden");
+    }, CONTROLS_HIDE_MS);
+  };
+  const revealControls = () => {
+    showControls();
+    scheduleHideControls();
+  };
+  shell.addEventListener("pointermove", revealControls);
+  shell.addEventListener("pointerdown", () => {
+    pointerHeld = true;
+    revealControls();
+  });
+  window.addEventListener("pointerup", () => {
+    if (!pointerHeld) return;
+    pointerHeld = false;
+    scheduleHideControls();
+  });
+  shell.addEventListener("keydown", revealControls);
+  controls.addEventListener("focusin", revealControls);
+  controls.addEventListener("focusout", scheduleHideControls);
+  video.addEventListener("play", scheduleHideControls);
+  video.addEventListener("pause", () => {
+    clearTimeout(hideControlsTimer);
+    showControls();
+  });
+  document.addEventListener("fullscreenchange", () => {
+    syncFullscreenButton();
+    if (!maximized()) {
+      clearTimeout(hideControlsTimer);
+      showControls();
+      return;
+    }
+    revealControls();
+  });
 
   const seekFromPointer = (event) => {
     const rect = timeline.getBoundingClientRect();
