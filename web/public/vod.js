@@ -2,11 +2,14 @@ import { api, el, formatDate, formatDuration, formatNumber, initLivePill, mediaU
 import { canTranscode, startTranscode } from "./vod-transcode.js";
 
 const MAX_CHAT_LINES = 150;
+const SEEK_STEP = 5;
 
 const TWITCH_EMBED_SCRIPT = "https://player.twitch.tv/js/embed/v1.js";
 
 const playerWrap = document.querySelector(".player-wrap");
 const chatLog = document.getElementById("chat");
+const watchLayout = document.querySelector(".watch");
+const chatPanel = document.querySelector(".chat-panel");
 const params = new URLSearchParams(location.search);
 const id = params.get("id");
 
@@ -18,6 +21,42 @@ let playback = { time: () => 0, seek: () => {} };
 function seek(seconds) {
   playback.seek(seconds);
 }
+
+function isTypingTarget(target) {
+  if (!(target instanceof Element)) return false;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest("input, textarea, select, [contenteditable], .chat-panel, .chat-log"));
+}
+
+function theaterActive() {
+  return document.body.classList.contains("theater-mode");
+}
+
+function syncTheaterChatHeight() {
+  if (!chatPanel) return;
+  chatPanel.style.height = "";
+  chatPanel.style.minHeight = "";
+  chatPanel.style.maxHeight = "";
+}
+
+function syncTheaterButton() {
+  const button = document.querySelector(".player-theater");
+  if (!button) return;
+  const on = theaterActive();
+  button.setAttribute("aria-pressed", on ? "true" : "false");
+  button.setAttribute("aria-label", on ? "Exit theater mode" : "Theater mode");
+  button.textContent = on ? "Exit theater" : "Theater";
+}
+
+function setTheater(on) {
+  document.body.classList.toggle("theater-mode", Boolean(on));
+  watchLayout?.classList.toggle("theater", Boolean(on));
+  syncTheaterButton();
+  requestAnimationFrame(syncTheaterChatHeight);
+  document.dispatchEvent(new Event("sk4-theaterchange"));
+}
+
+window.addEventListener("resize", syncTheaterChatHeight);
 
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const QUALITY_HEIGHTS = [720, 480, 360];
@@ -66,6 +105,8 @@ function useNativePlayer(vod, startAt, onError) {
   const tipGame = el("div", { class: "player-preview-game" });
   const tip = el("div", { class: "player-tip", hidden: true }, thumb, tipTime, tipGame);
   const marks = el("div", { class: "player-marks", hidden: true });
+  const markTip = el("div", { class: "player-mark-tip", hidden: true, role: "tooltip" });
+  marks.append(markTip);
   timeline.append(bands, played, scrub, tip);
 
   const playButton = el("button", { type: "button", class: "player-btn", "aria-label": "Play" }, "Play");
@@ -88,8 +129,14 @@ function useNativePlayer(vod, startAt, onError) {
   for (const quality of qualities) qualitySelect.append(el("option", { value: quality.id }, quality.label));
   const savedQuality = localStorage.getItem("sk4-vod-quality");
   if (qualities.some((quality) => quality.id === savedQuality)) qualitySelect.value = savedQuality;
+  const theaterButton = el("button", {
+    type: "button",
+    class: "player-btn player-theater",
+    "aria-label": theaterActive() ? "Exit theater mode" : "Theater mode",
+    "aria-pressed": theaterActive() ? "true" : "false",
+  }, theaterActive() ? "Exit theater" : "Theater");
   const fullscreenButton = el("button", { type: "button", class: "player-btn", "aria-label": "Maximize" }, "Maximize");
-  const controls = el("div", { class: "player-controls" }, playButton, timeLabel, volumeButton, volumeSlider, categoryLabel, speedSelect, qualitySelect, fullscreenButton);
+  const controls = el("div", { class: "player-controls" }, playButton, timeLabel, volumeButton, volumeSlider, categoryLabel, speedSelect, qualitySelect, theaterButton, fullscreenButton);
 
   const parent = playerWrap.parentElement;
   const next = playerWrap.nextSibling;
@@ -139,20 +186,45 @@ function useNativePlayer(vod, startAt, onError) {
     }));
     const changes = chapters.filter((chapter, index) => index > 0 && chapter.start_seconds > 0);
     marks.hidden = !changes.length || !total;
+    markTip.hidden = true;
     marks.replaceChildren(...changes.map((chapter) => {
       const left = Math.max(0, Math.min(100, (chapter.start_seconds / total) * 100));
-      return el("button", {
+      const mark = el("button", {
         type: "button",
         class: "player-mark",
         style: `left:${left}%`,
-        title: `${formatDuration(chapter.start_seconds)} · ${chapter.game}`,
-        "aria-label": `${chapter.game} at ${formatDuration(chapter.start_seconds)}`,
+        "aria-label": `Changes to ${chapter.game} at ${formatDuration(chapter.start_seconds)}`,
         onclick: (event) => {
           event.stopPropagation();
+          hideMarkTip();
           seekTo(chapter.start_seconds);
         },
       });
-    }));
+      const reveal = () => showMarkTip(mark, chapter);
+      mark.addEventListener("mouseenter", reveal);
+      mark.addEventListener("focus", reveal);
+      mark.addEventListener("mouseleave", hideMarkTip);
+      mark.addEventListener("blur", hideMarkTip);
+      return mark;
+    }), markTip);
+  };
+
+  const hideMarkTip = () => {
+    markTip.hidden = true;
+  };
+
+  const showMarkTip = (mark, chapter) => {
+    markTip.hidden = false;
+    markTip.replaceChildren(
+      el("div", { class: "player-mark-tip-game" }, chapter.game || "Unknown category"),
+      el("div", { class: "player-mark-tip-time" }, formatDuration(chapter.start_seconds)),
+    );
+    const marksRect = marks.getBoundingClientRect();
+    const markRect = mark.getBoundingClientRect();
+    const center = markRect.left - marksRect.left + markRect.width / 2;
+    const half = Math.max(markTip.offsetWidth / 2, 1);
+    const x = Math.max(half, Math.min(Math.max(half, marksRect.width - half), center));
+    markTip.style.left = `${x}px`;
   };
 
   const showThumb = (time) => {
@@ -368,15 +440,22 @@ function useNativePlayer(vod, startAt, onError) {
     fullscreenButton.textContent = maximized ? "Minimize" : "Maximize";
     fullscreenButton.setAttribute("aria-label", maximized ? "Minimize" : "Maximize");
   };
+  theaterButton.addEventListener("click", () => {
+    setTheater(!theaterActive());
+  });
   fullscreenButton.addEventListener("click", () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else shell.requestFullscreen?.();
   });
+  const theaterObserver = new ResizeObserver(() => syncTheaterChatHeight());
+  theaterObserver.observe(shell);
+  syncTheaterChatHeight();
 
   const CONTROLS_HIDE_MS = 2500;
   let hideControlsTimer = 0;
   let pointerHeld = false;
   const maximized = () => document.fullscreenElement === shell;
+  const immersive = () => maximized() || theaterActive();
   const controlsBusy = () => {
     if (pointerHeld || timeline === document.activeElement) return true;
     const active = document.activeElement;
@@ -385,12 +464,12 @@ function useNativePlayer(vod, startAt, onError) {
   const showControls = () => shell.classList.remove("controls-hidden");
   const scheduleHideControls = () => {
     clearTimeout(hideControlsTimer);
-    if (!maximized() || video.paused || controlsBusy()) {
+    if (!immersive() || video.paused || controlsBusy()) {
       showControls();
       return;
     }
     hideControlsTimer = setTimeout(() => {
-      if (!maximized() || video.paused || controlsBusy()) return;
+      if (!immersive() || video.paused || controlsBusy()) return;
       shell.classList.add("controls-hidden");
     }, CONTROLS_HIDE_MS);
   };
@@ -418,7 +497,16 @@ function useNativePlayer(vod, startAt, onError) {
   });
   document.addEventListener("fullscreenchange", () => {
     syncFullscreenButton();
-    if (!maximized()) {
+    syncTheaterChatHeight();
+    if (!immersive()) {
+      clearTimeout(hideControlsTimer);
+      showControls();
+      return;
+    }
+    revealControls();
+  });
+  document.addEventListener("sk4-theaterchange", () => {
+    if (!immersive()) {
       clearTimeout(hideControlsTimer);
       showControls();
       return;
@@ -435,8 +523,8 @@ function useNativePlayer(vod, startAt, onError) {
   timeline.addEventListener("mousemove", showHover);
   timeline.addEventListener("mouseleave", hideHover);
   timeline.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowRight") seekTo(currentTime() + 5);
-    if (event.key === "ArrowLeft") seekTo(currentTime() - 5);
+    if (event.key === "ArrowRight") seekTo(currentTime() + SEEK_STEP);
+    if (event.key === "ArrowLeft") seekTo(currentTime() - SEEK_STEP);
   });
   shell.addEventListener("keydown", (event) => {
     if (event.target.closest("select, button, input, .player-timeline")) return;
@@ -444,6 +532,15 @@ function useNativePlayer(vod, startAt, onError) {
       event.preventDefault();
       playButton.click();
     }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (!maximized()) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (isTypingTarget(event.target) || event.target === timeline) return;
+    event.preventDefault();
+    seekTo(currentTime() + (event.key === "ArrowRight" ? SEEK_STEP : -SEEK_STEP));
+    revealControls();
   });
   shell.tabIndex = 0;
 
