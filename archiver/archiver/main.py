@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from .chat import extract_chapters, fetch_third_party_emotes, process_chat
 from .config import Config
-from .download import download_chat, download_video, downscale_video, make_thumbnail, probe, run, splice_vod_prefix
+from .download import align_live_recording, download_chat, download_video, downscale_video, make_thumbnail, probe, run
 from .live import LiveCapture
 from .site import SiteClient
 from .state import State
@@ -191,13 +191,15 @@ class Archiver:
 
         video_path = workdir / "video.mp4"
         live_path = self.capture.ready_video(video.get("stream_id"))
+        live_parts = self.capture.ready_parts(video.get("stream_id"))
         used_live = False
         spliced = False
         reused = False
         if live_path:
             live_duration = probe(live_path)["duration"]
             missing = duration - live_duration if duration else 0
-            if live_recording_usable(live_path, duration) and missing <= 5:
+            close_enough = abs(missing) <= 0.4
+            if live_recording_usable(live_path, duration) and close_enough and len(live_parts) <= 1:
                 log.info("Using the live recording for VOD %s so the original audio is kept", vod_id)
                 self.status.set_task("record", "Using live recording", vod_id, title, live_path.parent)
                 if video_path.exists():
@@ -205,17 +207,25 @@ class Archiver:
                 shutil.copy2(live_path, video_path)
                 used_live = True
                 reused = True
-            elif live_recording_usable(live_path, duration) and missing > 5:
-                log.info("Live recording for VOD %s started late; keeping its audio after the Twitch VOD start", vod_id)
+            elif live_recording_usable(live_path, duration):
+                log.info("Live recording for VOD %s is missing %.0fs; filling those gaps on the Twitch timeline", vod_id, missing)
                 self.status.set_task("download", "Downloading video", vod_id, title, workdir)
                 vod_copy = workdir / "twitch-vod.mp4"
                 download_video(vod_id, workdir, self.config.max_height).replace(vod_copy)
-                self.status.set_task("record", "Joining live recording", vod_id, title, workdir)
-                splice_vod_prefix(vod_copy, live_path, video_path)
+                self.status.set_task("record", "Aligning live recording", vod_id, title, workdir)
+                try:
+                    align_live_recording(vod_copy, live_parts or [live_path], video_path)
+                    used_live = True
+                    spliced = True
+                    reused = True
+                except Exception:
+                    # Falling back to the Twitch VOD would archive the copyright-muted audio.
+                    log.exception("Could not align the live recording for %s; keeping the archive pending", vod_id)
+                    self.status.note_error(f"Live recording for {vod_id} could not be aligned")
+                    video_path.unlink(missing_ok=True)
+                    vod_copy.unlink(missing_ok=True)
+                    raise
                 vod_copy.unlink(missing_ok=True)
-                used_live = True
-                spliced = True
-                reused = True
             else:
                 log.warning("Live recording for VOD %s is too short; downloading the Twitch VOD instead", vod_id)
                 self.status.note_error(f"Live recording for {vod_id} was too short; archived the Twitch VOD")

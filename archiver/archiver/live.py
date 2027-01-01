@@ -51,6 +51,12 @@ class LiveCapture:
             return path
         return None
 
+    def ready_parts(self, stream_id) -> list:
+        """Original recording pieces. Joining them first would hide a gap in the middle of the stream."""
+        if not self.ready_video(stream_id):
+            return []
+        return self._parts(self.directory(stream_id))
+
     def discard(self, stream_id) -> None:
         directory = self.directory(stream_id)
         if not directory.exists():

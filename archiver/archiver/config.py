@@ -51,7 +51,7 @@ class Config:
             data_dir=Path(os.environ.get("DATA_DIR", "/data")),
             max_height=int(os.environ.get("MAX_HEIGHT", "1080")),
             poll_seconds=int(os.environ.get("POLL_SECONDS", "120")),
-            live_poll_seconds=int(os.environ.get("LIVE_POLL_SECONDS", "15")),
+            live_poll_seconds=int(os.environ.get("LIVE_POLL_SECONDS", "5")),
             vod_check_seconds=int(os.environ.get("VOD_CHECK_SECONDS", "600")),
             backfill=_bool("BACKFILL", True),
             max_attempts=int(os.environ.get("MAX_ATTEMPTS", "5")),
